@@ -45,9 +45,9 @@ export function PrintThermalInvoiceDialog({ order, open, onClose }: PrintThermal
 
     return (
         <Dialog open={open} onOpenChange={onClose}>
-            <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
+            <DialogContent className="w-[95vw] sm:max-w-2xl max-h-[92vh] overflow-y-auto">
                 <DialogHeader>
-                    <DialogTitle className="flex items-center gap-2">
+                    <DialogTitle className="flex items-center gap-2 text-lg">
                         <Receipt className="h-5 w-5 text-primary" />
                         In hóa đơn — {order.order_code}
                     </DialogTitle>
@@ -71,24 +71,31 @@ export function PrintThermalInvoiceDialog({ order, open, onClose }: PrintThermal
                     </div>
                 )}
 
-                <div className="mx-auto border rounded-lg bg-gray-50 shadow-inner overflow-hidden flex flex-col items-center">
-                    <div
-                        className="overflow-y-auto max-h-[55vh] bg-white"
-                        style={{ width: '72mm', maxWidth: '100%' }}
-                    >
-                        <div dangerouslySetInnerHTML={{ __html: previewHtml }} />
-                        {qrPayload && qrMeta?.show && (
-                            <div className="qr-block text-center mt-2 pt-2 border-t border-dashed border-black px-2 pb-3">
-                                <p className="font-bold text-[10px]">QUÉT MÃ THANH TOÁN</p>
-                                <p className="text-[8.5px] text-gray-700 my-0.5">
-                                    Số tiền còn phải trả (không phải tổng HĐ)
-                                </p>
-                                <p className="text-sm font-bold my-1">{formatThermalMoney(payAmount)} đ</p>
-                                <QRCodeSVG value={qrPayload} size={152} level="M" className="mx-auto" />
-                                <p className="text-[9px] mt-1">{qrMeta.bankLine}</p>
-                                <p className="text-[9px]">ND: {qrMeta.orderCode}</p>
+                <div className="w-full border rounded-xl bg-slate-100/80 shadow-inner overflow-hidden flex flex-col items-center p-3 sm:p-5">
+                    <div className="w-full overflow-y-auto max-h-[68vh] flex justify-center">
+                        <div
+                            className="bg-white rounded-md shadow-sm border border-slate-200/80 p-2 sm:p-3"
+                            style={{ width: '100%', maxWidth: '460px' }}
+                        >
+                            <div
+                                className="mx-auto"
+                                style={{ zoom: 1.38 }}
+                            >
+                                <div dangerouslySetInnerHTML={{ __html: previewHtml }} />
+                                {qrPayload && qrMeta?.show && (
+                                    <div className="qr-block text-center mt-2 pt-2 border-t border-dashed border-black px-2 pb-3">
+                                        <p className="font-bold text-[10px]">QUÉT MÃ THANH TOÁN</p>
+                                        <p className="text-[8.5px] text-gray-700 my-0.5">
+                                            Số tiền còn phải trả (không phải tổng HĐ)
+                                        </p>
+                                        <p className="text-sm font-bold my-1">{formatThermalMoney(payAmount)} đ</p>
+                                        <QRCodeSVG value={qrPayload} size={152} level="M" className="mx-auto" />
+                                        <p className="text-[9px] mt-1">{qrMeta.bankLine}</p>
+                                        <p className="text-[9px]">ND: {qrMeta.orderCode}</p>
+                                    </div>
+                                )}
                             </div>
-                        )}
+                        </div>
                     </div>
                 </div>
 

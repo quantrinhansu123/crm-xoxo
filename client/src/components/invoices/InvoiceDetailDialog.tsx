@@ -203,7 +203,11 @@ export function InvoiceDetailDialog({
                                                             acc + Number(s.unit_price) * (s.quantity || 1),
                                                         0,
                                                     );
-                                                    const productSurchargesTotal = Number(p.surcharge_amount) || 0;
+                                                    const productSurcharges: any[] = Array.isArray(p.surcharges) ? p.surcharges : [];
+                                                    const productSurchargesTotal = Number(p.surcharge_amount) || productSurcharges.reduce((acc: number, sur: any) => {
+                                                        const isPercent = Boolean(sur?.isPercent ?? sur?.is_percent);
+                                                        return acc + (isPercent ? Math.round((servicesTotal * Number(sur?.value || 0)) / 100) : Number(sur?.value || 0));
+                                                    }, 0);
                                                     const rowTotal = servicesTotal + productSurchargesTotal;
 
                                                     return (
@@ -223,22 +227,74 @@ export function InvoiceDetailDialog({
                                                                     invoice.order_product_service_ids?.includes(s.id);
                                                                 const qty = s.quantity || 1;
                                                                 const unitPrice = Number(s.unit_price) || 0;
+                                                                const svcSurcharges: any[] = Array.isArray(s.surcharges) ? s.surcharges : [];
                                                                 return (
-                                                                    <CompactItemRow
-                                                                        key={`m-s-${sIdx}`}
-                                                                        tag="DV"
-                                                                        tagClass="border border-purple-200 bg-purple-50 text-purple-700"
-                                                                        name={s.item_name}
-                                                                        qty={qty}
-                                                                        amount={formatCurrency(qty * unitPrice)}
-                                                                        muted={
-                                                                            !isPaid &&
-                                                                            !!invoice.order_product_service_ids?.length
-                                                                        }
-                                                                        rowClass="bg-muted/20 pl-3"
-                                                                    />
+                                                                    <React.Fragment key={`m-s-${sIdx}`}>
+                                                                        <CompactItemRow
+                                                                            tag="DV"
+                                                                            tagClass="border border-purple-200 bg-purple-50 text-purple-700"
+                                                                            name={s.item_name}
+                                                                            qty={qty}
+                                                                            amount={formatCurrency(qty * unitPrice)}
+                                                                            muted={
+                                                                                !isPaid &&
+                                                                                !!invoice.order_product_service_ids?.length
+                                                                            }
+                                                                            rowClass="bg-muted/20 pl-3"
+                                                                        />
+                                                                        {svcSurcharges.map((sur: any, surIdx: number) => {
+                                                                            const isPercent = Boolean(sur?.isPercent ?? sur?.is_percent);
+                                                                            const surAmt = isPercent
+                                                                                ? Math.round((unitPrice * qty * Number(sur?.value || 0)) / 100)
+                                                                                : Number(sur?.value || 0);
+                                                                            if (surAmt <= 0) return null;
+                                                                            return (
+                                                                                <CompactItemRow
+                                                                                    key={`m-s-${sIdx}-sur-${surIdx}`}
+                                                                                    tag="PP"
+                                                                                    tagClass="border border-orange-200 bg-orange-50 text-orange-700"
+                                                                                    name={`${sur.label || 'Phụ phí'}${isPercent ? ` (${sur.value}%)` : ''}`}
+                                                                                    qty={1}
+                                                                                    amount={`+${formatCurrency(surAmt)}`}
+                                                                                    amountClass="text-orange-700"
+                                                                                    rowClass="bg-orange-50/30 pl-4"
+                                                                                />
+                                                                            );
+                                                                        })}
+                                                                    </React.Fragment>
                                                                 );
                                                             })}
+                                                            {productSurcharges.length > 0 ? (
+                                                                productSurcharges.map((sur: any, surIdx: number) => {
+                                                                    const isPercent = Boolean(sur?.isPercent ?? sur?.is_percent);
+                                                                    const surAmt = isPercent
+                                                                        ? Math.round((servicesTotal * Number(sur?.value || 0)) / 100)
+                                                                        : Number(sur?.value || 0);
+                                                                    if (surAmt <= 0) return null;
+                                                                    return (
+                                                                        <CompactItemRow
+                                                                            key={`m-p-${pIdx}-sur-${surIdx}`}
+                                                                            tag="PP"
+                                                                            tagClass="border border-orange-200 bg-orange-50 text-orange-700"
+                                                                            name={`${sur.label || 'Phụ phí'}${isPercent ? ` (${sur.value}%)` : ''}`}
+                                                                            qty={1}
+                                                                            amount={`+${formatCurrency(surAmt)}`}
+                                                                            amountClass="text-orange-700"
+                                                                            rowClass="bg-orange-50/30 pl-3"
+                                                                        />
+                                                                    );
+                                                                })
+                                                            ) : productSurchargesTotal > 0 ? (
+                                                                <CompactItemRow
+                                                                    tag="PP"
+                                                                    tagClass="border border-orange-200 bg-orange-50 text-orange-700"
+                                                                    name="Phụ phí sản phẩm"
+                                                                    qty={1}
+                                                                    amount={`+${formatCurrency(productSurchargesTotal)}`}
+                                                                    amountClass="text-orange-700"
+                                                                    rowClass="bg-orange-50/30 pl-3"
+                                                                />
+                                                            ) : null}
                                                         </React.Fragment>
                                                     );
                                                 })}
@@ -251,16 +307,37 @@ export function InvoiceDetailDialog({
                                                             const isPaid = invoice.order_item_ids?.includes(item.id);
                                                             const qty = item.quantity || 1;
                                                             const unitPrice = Number(item.unit_price) || 0;
+                                                            const itemSurcharges: any[] = Array.isArray(item.surcharges) ? item.surcharges : [];
                                                             return (
-                                                                <CompactItemRow
-                                                                    key={`m-sale-${i}`}
-                                                                    tag={item.item_type === 'voucher' ? 'VC' : 'BK'}
-                                                                    tagClass="border border-emerald-200 bg-emerald-50 text-emerald-700"
-                                                                    name={item.item_name}
-                                                                    qty={qty}
-                                                                    amount={formatCurrency(qty * unitPrice)}
-                                                                    muted={!isPaid && !!invoice.order_item_ids?.length}
-                                                                />
+                                                                <React.Fragment key={`m-sale-${i}`}>
+                                                                    <CompactItemRow
+                                                                        tag={item.item_type === 'voucher' ? 'VC' : 'BK'}
+                                                                        tagClass="border border-emerald-200 bg-emerald-50 text-emerald-700"
+                                                                        name={item.item_name}
+                                                                        qty={qty}
+                                                                        amount={formatCurrency(qty * unitPrice)}
+                                                                        muted={!isPaid && !!invoice.order_item_ids?.length}
+                                                                    />
+                                                                    {itemSurcharges.map((sur: any, surIdx: number) => {
+                                                                        const isPercent = Boolean(sur?.isPercent ?? sur?.is_percent);
+                                                                        const surAmt = isPercent
+                                                                            ? Math.round((unitPrice * qty * Number(sur?.value || 0)) / 100)
+                                                                            : Number(sur?.value || 0);
+                                                                        if (surAmt <= 0) return null;
+                                                                        return (
+                                                                            <CompactItemRow
+                                                                                key={`m-sale-${i}-sur-${surIdx}`}
+                                                                                tag="PP"
+                                                                                tagClass="border border-orange-200 bg-orange-50 text-orange-700"
+                                                                                name={`${sur.label || 'Phụ phí'}${isPercent ? ` (${sur.value}%)` : ''}`}
+                                                                                qty={1}
+                                                                                amount={`+${formatCurrency(surAmt)}`}
+                                                                                amountClass="text-orange-700"
+                                                                                rowClass="bg-orange-50/30 pl-3"
+                                                                            />
+                                                                        );
+                                                                    })}
+                                                                </React.Fragment>
                                                             );
                                                         })}
                                                     </>
@@ -411,25 +488,54 @@ export function InvoiceDetailDialog({
                         )}
 
                         {/* Summary */}
-                        <div className="space-y-1 rounded-lg border border-primary/10 bg-gradient-to-r from-primary/5 to-primary/10 p-2.5 sm:space-y-2 sm:p-4">
-                            <div className="flex justify-between text-xs sm:text-sm">
-                                <span>Tạm tính</span>
-                                <span className="font-medium">{formatCurrency(invoice.subtotal)}</span>
-                            </div>
-                            {invoice.discount > 0 && (
-                                <div className="flex justify-between text-xs text-green-600 sm:text-sm">
-                                    <span className="flex items-center gap-1">
-                                        <Gift className="h-3 w-3" />
-                                        Giảm giá
-                                    </span>
-                                    <span className="font-medium">-{formatCurrency(invoice.discount)}</span>
+                        {(() => {
+                            const orderSurcharges: any[] = Array.isArray((invoice.order as any)?.surcharges)
+                                ? (invoice.order as any).surcharges
+                                : [];
+                            const orderSurchargesAmount = Number((invoice.order as any)?.surcharges_amount) || 0;
+                            const surchargeRows = orderSurcharges
+                                .map((sur: any) => {
+                                    const isPercent = Boolean(sur?.isPercent ?? sur?.is_percent);
+                                    const val = Number(sur?.value) || 0;
+                                    const amt = isPercent ? Math.round((Number(invoice.subtotal || 0) * val) / 100) : val;
+                                    return {
+                                        label: `${sur?.label || sur?.type || 'Phụ phí'}${isPercent ? ` (${val}%)` : ''}`,
+                                        amount: amt,
+                                    };
+                                })
+                                .filter((r) => r.amount > 0);
+                            if (surchargeRows.length === 0 && orderSurchargesAmount > 0) {
+                                surchargeRows.push({ label: 'Phụ phí đơn hàng', amount: orderSurchargesAmount });
+                            }
+
+                            return (
+                                <div className="space-y-1 rounded-lg border border-primary/10 bg-gradient-to-r from-primary/5 to-primary/10 p-2.5 sm:space-y-2 sm:p-4">
+                                    <div className="flex justify-between text-xs sm:text-sm">
+                                        <span>Tạm tính</span>
+                                        <span className="font-medium">{formatCurrency(invoice.subtotal)}</span>
+                                    </div>
+                                    {surchargeRows.map((sur, idx) => (
+                                        <div key={`ord-sur-${idx}`} className="flex justify-between text-xs text-orange-700 sm:text-sm">
+                                            <span>+ {sur.label}</span>
+                                            <span className="font-medium">+{formatCurrency(sur.amount)}</span>
+                                        </div>
+                                    ))}
+                                    {invoice.discount > 0 && (
+                                        <div className="flex justify-between text-xs text-green-600 sm:text-sm">
+                                            <span className="flex items-center gap-1">
+                                                <Gift className="h-3 w-3" />
+                                                Giảm giá
+                                            </span>
+                                            <span className="font-medium">-{formatCurrency(invoice.discount)}</span>
+                                        </div>
+                                    )}
+                                    <div className="flex justify-between border-t border-primary/20 pt-1.5 text-sm font-bold sm:pt-2 sm:text-lg">
+                                        <span>Tổng TT</span>
+                                        <span className="text-primary">{formatCurrency(invoice.total_amount)}</span>
+                                    </div>
                                 </div>
-                            )}
-                            <div className="flex justify-between border-t border-primary/20 pt-1.5 text-sm font-bold sm:pt-2 sm:text-lg">
-                                <span>Tổng TT</span>
-                                <span className="text-primary">{formatCurrency(invoice.total_amount)}</span>
-                            </div>
-                        </div>
+                            );
+                        })()}
 
                         {/* Details */}
                         <div className="grid grid-cols-2 gap-2 text-xs sm:gap-4 sm:text-sm">

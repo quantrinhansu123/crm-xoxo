@@ -37,7 +37,7 @@ const statusLabels: Record<string, { label: string; variant: 'default' | 'second
 
 const subTypeLabels: Record<string, string> = {
     annual: 'Xin nghỉ phép (Trước 30 ngày)',
-    unexpected_leave: 'Xin nghỉ đột xuất (Trước 3 ngày)',
+    unexpected_leave: 'Xin nghỉ đột xuất',
     unexpected_late: 'Đột xuất (Trước 24 tiếng)',
     planned_late: 'Xin trước (Trước 64 tiếng)',
 };
@@ -119,10 +119,7 @@ export function LeaveRequestsPage() {
                 toast.error('Xin nghỉ phép phải báo trước ít nhất 30 ngày');
                 return;
             }
-            if (formSubType === 'unexpected_leave' && diffDays < 3) {
-                toast.error('Xin nghỉ đột xuất phải báo trước ít nhất 3 ngày');
-                return;
-            }
+            // Nghỉ đột xuất cho phép tạo bất kỳ lúc nào (kể cả sát giờ)
         } else if (formType === 'late') {
             if (formSubType === 'planned_late' && diffHours < 64) {
                 toast.error('Xin đi muộn (trước 64 tiếng) phải báo trước ít nhất 64 tiếng');
@@ -359,7 +356,7 @@ export function LeaveRequestsPage() {
                                         {formType === 'leave' ? (
                                             <>
                                                 <SelectItem value="annual">Nghỉ phép (Trước 30 ngày)</SelectItem>
-                                                <SelectItem value="unexpected_leave">Nghỉ đột xuất (Trước 3 ngày)</SelectItem>
+                                                <SelectItem value="unexpected_leave">Nghỉ đột xuất</SelectItem>
                                             </>
                                         ) : (
                                             <>

@@ -16,85 +16,65 @@ function isVideoFile(file: File): boolean {
     return /\.(mp4|webm|mov|m4v|ogg|avi|mkv)$/i.test(file.name);
 }
 
+function fileToBase64(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+            const result = String(reader.result || '');
+            const base64 = result.includes(',') ? result.split(',')[1] : result;
+            if (!base64) {
+                reject(new Error('Không đọc được nội dung file'));
+                return;
+            }
+            resolve(base64);
+        };
+        reader.onerror = () => reject(reader.error || new Error('Lỗi đọc file'));
+        reader.readAsDataURL(file);
+    });
+}
+
 /**
- * Upload tạm lên Supabase → Apps Script lấy URL lưu Drive → xóa file tạm trên Supabase.
- * Khớp Web App đang live (chỉ nhận { url }).
- * URL lưu DB = link Drive (play được).
+ * Upload ảnh/video thẳng lên Google Drive (không qua Supabase Storage).
+ * Cần server có GOOGLE_DRIVE_APPSCRIPT_URL.
  */
 export async function uploadFile(
-    bucket: string,
+    _bucket: string,
     path: string,
     file: File
 ): Promise<{ url: string | null; error: Error | null }> {
-    let tempPath: string | null = null;
-
     try {
         const fileExt = file.name.split('.').pop() || (isVideoFile(file) ? 'mp4' : 'jpg');
         const fileName = `${Date.now()}-${Math.random().toString(36).substring(7)}.${fileExt}`;
-        tempPath = `${path}/${fileName}`;
+        const base64 = await fileToBase64(file);
 
-        const { error: uploadError } = await supabase.storage
-            .from(bucket)
-            .upload(tempPath, file, {
-                cacheControl: '3600',
-                upsert: false,
-            });
+        // ~30MB file → ~40MB base64 (Apps Script quota)
+        if (base64.length > 40 * 1024 * 1024) {
+            throw new Error('File quá lớn để đẩy Drive (tối đa ~30MB)');
+        }
 
-        if (uploadError) throw uploadError;
-
-        const { data } = supabase.storage.from(bucket).getPublicUrl(tempPath);
-        const publicUrl = data.publicUrl;
-
-        let driveRes;
-        try {
-            driveRes = await api.post('/media/to-drive', {
-                url: publicUrl,
+        const driveRes = await api.post(
+            '/media/to-drive-file',
+            {
+                base64,
+                mimeType: file.type || (isVideoFile(file) ? 'video/mp4' : 'image/jpeg'),
                 fileName,
                 folder: path || 'media',
-            });
-        } catch (driveErr: any) {
-            const status = driveErr?.response?.status;
-            // Server chưa deploy /api/media hoặc Apps Script lỗi → giữ file trên Supabase
-            if (status === 404 || status === 502 || status === 503) {
-                console.warn(
-                    `[uploadFile] /media/to-drive trả ${status} — giữ URL Supabase. Cần deploy backend + GOOGLE_DRIVE_APPSCRIPT_URL.`
-                );
-                tempPath = null; // giữ file trên Supabase
-                return { url: publicUrl, error: null };
-            }
-            throw driveErr;
-        }
+            },
+            { timeout: 120_000 }
+        );
 
         const drive = driveRes.data?.data;
-        if (driveRes.data?.status === 'skipped') {
-            // Chưa cấu hình Apps Script → giữ URL Supabase
-            tempPath = null;
-            return { url: publicUrl, error: null };
-        }
-
         const driveId = drive?.driveFileId;
         if (!driveId && !drive?.playUrl && !drive?.driveLink) {
             throw new Error('Drive không trả về link file');
         }
 
-        // Xóa file tạm trên Supabase — media chính nằm trên Drive
-        await supabase.storage.from(bucket).remove([tempPath]);
-        tempPath = null;
-
-        // Dùng /preview để bấm xem được trong CRM (iframe)
         const url = driveId
             ? buildDriveMediaUrl(driveId, fileName)
             : `${drive?.playUrl || drive?.driveLink}#${fileName}`;
 
         return { url, error: null };
     } catch (error: any) {
-        if (tempPath) {
-            try {
-                await supabase.storage.from(bucket).remove([tempPath]);
-            } catch {
-                /* ignore cleanup */
-            }
-        }
         const message =
             error?.response?.data?.message ||
             error?.message ||
@@ -108,6 +88,7 @@ export async function deleteFile(
     filePath: string
 ): Promise<{ error: Error | null }> {
     try {
+        // File mới nằm trên Drive — chỉ dọn nếu còn bản cũ trên Supabase Storage
         const { error } = await supabase.storage.from(bucket).remove([filePath]);
         if (error) throw error;
         return { error: null };

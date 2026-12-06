@@ -3,6 +3,13 @@ import { supabaseAdmin } from '../config/supabase.js';
 import { ApiError } from '../middleware/errorHandler.js';
 import { authenticate, AuthenticatedRequest, authorize } from '../middleware/auth.js';
 import { notifyFinanceEvent } from '../utils/financeNotifications.js';
+import {
+    assertTransactionAmountMatches,
+    buildIdempotencyLockKey,
+    isUniqueConstraintError,
+    normalizeIdempotencyMetadata,
+    withTransactionIdempotencyLock,
+} from '../utils/transactionIdempotency.js';
 
 const router = Router();
 
@@ -42,17 +49,21 @@ function buildTransactionChanges(
 async function generateTransactionCode(type: 'income' | 'expense'): Promise<string> {
     const prefix = type === 'income' ? 'PT' : 'PC';
 
-    const { data: transactions } = await supabaseAdmin
+    const { data: transactions, error } = await supabaseAdmin
         .from('transactions')
         .select('code')
         .like('code', `${prefix}%`)
         .order('created_at', { ascending: false })
         .limit(100);
 
+    if (error) {
+        throw new ApiError('Lỗi sinh mã phiếu giao dịch: ' + error.message, 500);
+    }
+
     let maxNumber = 0;
     if (transactions && transactions.length > 0) {
         for (const trans of transactions) {
-            const numStr = trans.code.replace(prefix, '');
+            const numStr = String(trans.code || '').replace(prefix, '');
             const num = parseInt(numStr, 10);
             if (!isNaN(num) && num > maxNumber) maxNumber = num;
         }
@@ -64,8 +75,31 @@ async function generateTransactionCode(type: 'income' | 'expense'): Promise<stri
 // Get all transactions
 router.get('/', authenticate, async (req: AuthenticatedRequest, res, next) => {
     try {
-        const { type, status, search, payment_method, category, page = 1, limit = 50, start_date, end_date } = req.query;
-        const offset = (Number(page) - 1) * Number(limit);
+        const { type, status, search, payment_method, category, page = 1, limit = 100, start_date, end_date } = req.query;
+        const pageNum = Math.max(1, Number(page) || 1);
+        const limitNum = Math.min(1000, Math.max(1, Number(limit) || 100));
+        const offset = (pageNum - 1) * limitNum;
+
+        let matchedOrderIdsFromSearch: string[] = [];
+        const searchStr = typeof search === 'string' ? search.trim() : '';
+        if (searchStr) {
+            const { data: matchedCustomers } = await supabaseAdmin
+                .from('customers')
+                .select('id')
+                .or(`name.ilike.%${searchStr}%,phone.ilike.%${searchStr}%`)
+                .limit(100);
+            const customerIds = (matchedCustomers || []).map((c: any) => c.id);
+            const orderFilters: string[] = [`order_code.ilike.%${searchStr}%`];
+            if (customerIds.length > 0) {
+                orderFilters.push(`customer_id.in.(${customerIds.join(',')})`);
+            }
+            const { data: matchedOrders } = await supabaseAdmin
+                .from('orders')
+                .select('id')
+                .or(orderFilters.join(','))
+                .limit(200);
+            matchedOrderIdsFromSearch = (matchedOrders || []).map((o: any) => o.id);
+        }
 
         let query = supabaseAdmin
             .from('transactions')
@@ -74,15 +108,25 @@ router.get('/', authenticate, async (req: AuthenticatedRequest, res, next) => {
                 created_by_user:users!transactions_created_by_fkey(id, name, avatar),
                 approved_by_user:users!transactions_approved_by_fkey(id, name)
             `, { count: 'exact' })
+            .order('date', { ascending: false })
             .order('created_at', { ascending: false })
-            .range(offset, offset + Number(limit) - 1);
+            .range(offset, offset + limitNum - 1);
 
         if (type) query = query.eq('type', type);
-        if (status) query = query.eq('status', status);
+        if (status && status !== 'all') query = query.eq('status', status);
         if (payment_method && payment_method !== 'all') query = query.eq('payment_method', payment_method);
         if (category && category !== 'all') query = query.eq('category', category);
-        if (search) {
-            query = query.or(`code.ilike.%${search}%,category.ilike.%${search}%,notes.ilike.%${search}%`);
+        if (searchStr) {
+            const orParts = [
+                `code.ilike.%${searchStr}%`,
+                `category.ilike.%${searchStr}%`,
+                `notes.ilike.%${searchStr}%`,
+                `order_code.ilike.%${searchStr}%`,
+            ];
+            if (matchedOrderIdsFromSearch.length > 0) {
+                orParts.push(`order_id.in.(${matchedOrderIdsFromSearch.join(',')})`);
+            }
+            query = query.or(orParts.join(','));
         }
         if (start_date) query = query.gte('date', start_date);
         if (end_date) query = query.lte('date', end_date);
@@ -178,30 +222,65 @@ router.get('/summary', authenticate, async (req: AuthenticatedRequest, res, next
 
         // Base queries
         const getBaseQuery = () => supabaseAdmin.from('transactions');
+        const effectiveStatusForTotals =
+            status && status !== 'all' ? String(status) : 'approved';
 
-        let incomeQuery = getBaseQuery().select('amount').eq('type', 'income').eq('status', 'approved');
-        let expenseQuery = getBaseQuery().select('amount').eq('type', 'expense').eq('status', 'approved');
+        let incomeQuery = getBaseQuery().select('amount').eq('type', 'income').eq('status', effectiveStatusForTotals);
+        let expenseQuery = getBaseQuery().select('amount').eq('type', 'expense').eq('status', effectiveStatusForTotals);
         let incomeCountQuery = getBaseQuery().select('*', { count: 'exact', head: true }).eq('type', 'income');
         let expenseCountQuery = getBaseQuery().select('*', { count: 'exact', head: true }).eq('type', 'expense');
         let pendingIncomeQuery = getBaseQuery().select('*', { count: 'exact', head: true }).eq('type', 'income').eq('status', 'pending');
         let pendingExpenseQuery = getBaseQuery().select('*', { count: 'exact', head: true }).eq('type', 'expense').eq('status', 'pending');
 
+        const searchStr = typeof search === 'string' ? search.trim() : '';
+        let matchedOrderIdsFromSearch: string[] = [];
+        if (searchStr) {
+            const { data: matchedCustomers } = await supabaseAdmin
+                .from('customers')
+                .select('id')
+                .or(`name.ilike.%${searchStr}%,phone.ilike.%${searchStr}%`)
+                .limit(100);
+            const customerIds = (matchedCustomers || []).map((c: any) => c.id);
+            const orderFilters: string[] = [`order_code.ilike.%${searchStr}%`];
+            if (customerIds.length > 0) {
+                orderFilters.push(`customer_id.in.(${customerIds.join(',')})`);
+            }
+            const { data: matchedOrders } = await supabaseAdmin
+                .from('orders')
+                .select('id')
+                .or(orderFilters.join(','))
+                .limit(200);
+            matchedOrderIdsFromSearch = (matchedOrders || []).map((o: any) => o.id);
+        }
+
         // Apply shared filters
         const queries = [
-            incomeQuery, expenseQuery, 
+            incomeQuery, expenseQuery,
             incomeCountQuery, expenseCountQuery,
             pendingIncomeQuery, pendingExpenseQuery
         ];
-        
+
         for (let q of queries) {
             if (start_date) q.gte('date', start_date);
             if (end_date) q.lte('date', end_date);
             if (payment_method && payment_method !== 'all') q.eq('payment_method', payment_method);
             if (category && category !== 'all') q.eq('category', category);
-            if (status && status !== 'all') q.eq('status', status);
-            if (search) {
-                q.or(`code.ilike.%${search}%,category.ilike.%${search}%,notes.ilike.%${search}%`);
+            if (searchStr) {
+                const orParts = [
+                    `code.ilike.%${searchStr}%`,
+                    `category.ilike.%${searchStr}%`,
+                    `notes.ilike.%${searchStr}%`,
+                    `order_code.ilike.%${searchStr}%`,
+                ];
+                if (matchedOrderIdsFromSearch.length > 0) {
+                    orParts.push(`order_id.in.(${matchedOrderIdsFromSearch.join(',')})`);
+                }
+                q.or(orParts.join(','));
             }
+        }
+        if (status && status !== 'all') {
+            incomeCountQuery.eq('status', status);
+            expenseCountQuery.eq('status', status);
         }
 
         const [incomeRes, expenseRes, incomeCountRes, expenseCountRes, pIncRes, pExpRes] = await Promise.all([
@@ -390,15 +469,18 @@ router.post('/', authenticate, async (req: AuthenticatedRequest, res, next) => {
             metadata,
         } = req.body;
 
-        if (!type || !category || !amount) {
+        if (!type || !category || amount === undefined || amount === null || amount === '') {
             throw new ApiError('Loại, danh mục và số tiền là bắt buộc', 400);
+        }
+
+        const numericAmount = Number(amount);
+        if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+            throw new ApiError('Số tiền giao dịch phải lớn hơn 0', 400);
         }
 
         if (!['income', 'expense'].includes(type)) {
             throw new ApiError('Loại giao dịch không hợp lệ', 400);
         }
-
-        const code = await generateTransactionCode(type);
 
         let resolvedOrderId = order_id || null;
         let resolvedOrderCode = order_code || null;
@@ -406,12 +488,15 @@ router.post('/', authenticate, async (req: AuthenticatedRequest, res, next) => {
         let productCode: string | null = null;
 
         if (resolvedProductId) {
-            const { data: op } = await supabaseAdmin
+            const { data: op, error: opErr } = await supabaseAdmin
                 .from('order_products')
                 .select('id, product_code, order_id, order:orders(id, order_code)')
                 .eq('id', resolvedProductId)
                 .single();
 
+            if (opErr && opErr.code !== 'PGRST116') {
+                throw new ApiError('Lỗi kiểm tra sản phẩm đơn hàng: ' + opErr.message, 500);
+            }
             if (!op) {
                 throw new ApiError('Không tìm thấy sản phẩm đơn hàng', 400);
             }
@@ -422,59 +507,137 @@ router.post('/', authenticate, async (req: AuthenticatedRequest, res, next) => {
             resolvedOrderCode = orderRow?.order_code || resolvedOrderCode;
         }
 
-        const mergedMetadata =
-            metadata && typeof metadata === 'object'
-                ? { ...metadata, ...(productCode ? { product_code: productCode } : {}) }
-                : productCode
-                  ? { product_code: productCode }
-                  : {};
+        const { metadata: mergedMetadata, idempotencyKey } = normalizeIdempotencyMetadata(
+            metadata,
+            productCode ? { product_code: productCode } : {}
+        );
 
-        const insertPayload: Record<string, unknown> = {
-            code,
-            type,
-            category,
-            amount,
-            payment_method: payment_method || 'cash',
-            notes,
-            image_url,
-            date: date || new Date().toISOString().split('T')[0],
-            order_id: resolvedOrderId,
-            order_code: resolvedOrderCode,
-            order_product_id: resolvedProductId,
-            metadata: mergedMetadata,
-            status: req.body.status || 'pending',
-            created_by: req.user!.id,
-            approved_by: req.body.status === 'approved' ? req.user!.id : null,
-            approved_at: req.body.status === 'approved' ? new Date().toISOString() : null,
-        };
-
-        let { data: transaction, error } = await supabaseAdmin
-            .from('transactions')
-            .insert(insertPayload)
-            .select(`
-                *,
-                created_by_user:users!transactions_created_by_fkey(id, name, avatar)
-            `)
-            .single();
-
-        if (error && String(error.message || '').includes('order_product_id')) {
-            const { order_product_id: _op, ...legacyPayload } = insertPayload;
-            const retry = await supabaseAdmin
+        const findExistingByIdempotencyKey = async () => {
+            let existingQuery = supabaseAdmin
                 .from('transactions')
-                .insert(legacyPayload)
                 .select(`
                     *,
                     created_by_user:users!transactions_created_by_fkey(id, name, avatar)
                 `)
-                .single();
-            transaction = retry.data;
-            error = retry.error;
+                .eq('type', type)
+                .or('status.is.null,status.neq.cancelled')
+                .contains('metadata', { idempotency_key: idempotencyKey })
+                .limit(1);
+            if (resolvedOrderId) {
+                existingQuery = existingQuery.eq('order_id', resolvedOrderId);
+            } else {
+                existingQuery = existingQuery.is('order_id', null);
+            }
+            const { data: existingRows, error: existingErr } = await existingQuery;
+            if (existingErr) {
+                throw new ApiError('Lỗi kiểm tra trùng lặp phiếu giao dịch: ' + existingErr.message, 500);
+            }
+            return existingRows && existingRows.length > 0 ? existingRows[0] : null;
+        };
+
+        const resolveDeduplicatedTransaction = (existing: any) => {
+            assertTransactionAmountMatches(existing, numericAmount, type);
+            return { transaction: existing, deduplicated: true as const };
+        };
+
+        const createOrDeduplicate = async (): Promise<{ transaction: any; deduplicated: boolean; code: string }> => {
+            if (idempotencyKey) {
+                const existing = await findExistingByIdempotencyKey();
+                if (existing) {
+                    const dedup = resolveDeduplicatedTransaction(existing);
+                    return { ...dedup, code: existing.code };
+                }
+            }
+
+            let createdTx: any = null;
+            let insertErr: any = null;
+            let generatedCode = '';
+
+            for (let attempt = 0; attempt < 5; attempt++) {
+                generatedCode = await generateTransactionCode(type);
+
+                const insertPayload: Record<string, unknown> = {
+                    code: generatedCode,
+                    type,
+                    category,
+                    amount: numericAmount,
+                    payment_method: payment_method || 'cash',
+                    notes,
+                    image_url,
+                    date: date || new Date().toISOString().split('T')[0],
+                    order_id: resolvedOrderId,
+                    order_code: resolvedOrderCode,
+                    order_product_id: resolvedProductId,
+                    metadata: mergedMetadata,
+                    status: req.body.status || 'pending',
+                    created_by: req.user!.id,
+                    approved_by: req.body.status === 'approved' ? req.user!.id : null,
+                    approved_at: req.body.status === 'approved' ? new Date().toISOString() : null,
+                };
+
+                const inserted = await supabaseAdmin
+                    .from('transactions')
+                    .insert(insertPayload)
+                    .select(`
+                        *,
+                        created_by_user:users!transactions_created_by_fkey(id, name, avatar)
+                    `)
+                    .single();
+                createdTx = inserted.data;
+                insertErr = inserted.error;
+
+                if (insertErr && String(insertErr.message || '').includes('order_product_id')) {
+                    const { order_product_id: _op, ...legacyPayload } = insertPayload;
+                    const retry = await supabaseAdmin
+                        .from('transactions')
+                        .insert(legacyPayload)
+                        .select(`
+                            *,
+                            created_by_user:users!transactions_created_by_fkey(id, name, avatar)
+                        `)
+                        .single();
+                    createdTx = retry.data;
+                    insertErr = retry.error;
+                }
+
+                if (!insertErr && createdTx) {
+                    return { transaction: createdTx, deduplicated: false, code: generatedCode };
+                }
+
+                if (!isUniqueConstraintError(insertErr)) break;
+
+                // Nếu trùng do race trên idempotency_key, đọc lại phiếu vừa thắng race và kiểm tra khớp số tiền
+                if (idempotencyKey) {
+                    const existingAfterRace = await findExistingByIdempotencyKey();
+                    if (existingAfterRace) {
+                        const dedup = resolveDeduplicatedTransaction(existingAfterRace);
+                        return { ...dedup, code: existingAfterRace.code };
+                    }
+                }
+                // Nếu trùng mã code (race generateTransactionCode), lặp lại để sinh mã mới
+            }
+
+            console.error('Error creating transaction:', insertErr);
+            throw new ApiError('Lỗi khi tạo giao dịch: ' + (insertErr?.message || 'Không thể tạo bản ghi'), 500);
+        };
+
+        const result = idempotencyKey
+            ? await withTransactionIdempotencyLock(
+                  buildIdempotencyLockKey(type, resolvedOrderId, idempotencyKey),
+                  createOrDeduplicate
+              )
+            : await createOrDeduplicate();
+
+        if (result.deduplicated) {
+            return res.status(200).json({
+                status: 'success',
+                data: { transaction: result.transaction, deduplicated: true },
+                message: `Phiếu ${type === 'income' ? 'thu' : 'chi'} ${result.transaction.code} đã tồn tại`,
+            });
         }
 
-        if (error) {
-            console.error('Error creating transaction:', error);
-            throw new ApiError('Lỗi khi tạo giao dịch: ' + error.message, 500);
-        }
+        const transaction = result.transaction;
+        const code = result.code;
 
         const transactionLabel = type === 'income' ? 'phiếu thu' : 'phiếu chi';
         notifyFinanceEvent({
@@ -490,6 +653,7 @@ router.post('/', authenticate, async (req: AuthenticatedRequest, res, next) => {
                 code: transaction.code,
                 voucher_code: transaction.code,
                 type: transaction.type,
+                transaction_type: transaction.type,
                 category: transaction.category,
                 amount: transaction.amount,
                 payment_method: transaction.payment_method,

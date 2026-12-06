@@ -92,6 +92,7 @@ const expenseCategories = [
     'Mua vật tư',
     'Chi phí vận hành',
     'Phí ship nhận hàng',
+    'Phí ship giao hàng',
     'Phí ship gửi đối tác',
     'Thanh toán phí đối tác',
     'Chi khác',
@@ -101,6 +102,7 @@ const expenseCategoriesWithOrder = [
     'Mua phụ kiện',
     'Mua vật tư',
     'Phí ship nhận hàng',
+    'Phí ship giao hàng',
     'Phí ship gửi đối tác',
     'Thanh toán phí đối tác',
     'Chi phí vận hành',
@@ -1023,6 +1025,9 @@ export function FinancePage({ currentUser, initialTab = 'income', onTabChange }:
 
     // Data states
     const [transactions, setTransactions] = useState<Transaction[]>([]);
+    const [page, setPage] = useState(1);
+    const [totalPages, setTotalPages] = useState(1);
+    const [totalCount, setTotalCount] = useState(0);
     const [summary, setSummary] = useState({
         totalIncome: 0,
         totalExpense: 0,
@@ -1153,22 +1158,38 @@ export function FinancePage({ currentUser, initialTab = 'income', onTabChange }:
         fetchRelatedData();
     }, [selectedTransaction]);
 
+    // Reset to page 1 whenever filters or tab change
+    useEffect(() => {
+        setPage(1);
+    }, [activeTab, statusFilter, searchTerm, fundFilter, categoryFilter, timeFilter, startDate, endDate, creatorFilter, employeeFilter, payerType, payerName, payerCode, payerPhone]);
+
     // Fetch transactions
     const fetchTransactions = useCallback(async () => {
         setLoading(true);
         try {
-            const params: any = {};
+            const hasClientSideFilters = Boolean(
+                creatorFilter.trim() ||
+                employeeFilter.trim() ||
+                payerName.trim() ||
+                payerCode.trim() ||
+                payerPhone.trim()
+            );
+            const params: any = {
+                page: hasClientSideFilters ? 1 : page,
+                limit: hasClientSideFilters ? 1000 : 200,
+            };
 
             if (statusFilter !== 'all') params.status = statusFilter;
-            if (searchTerm) params.search = searchTerm;
+            if (searchTerm.trim()) params.search = searchTerm.trim();
             if (fundFilter !== 'all') params.payment_method = fundFilter;
             if (categoryFilter !== 'all') params.category = categoryFilter;
 
-            // Handle Time Filter
+            // Handle Time Filter (dùng giờ local thay vì toISOString để không bị lệch ngày UTC+7)
             if (timeFilter === 'this_month') {
                 const now = new Date();
-                const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
-                params.start_date = startOfMonth;
+                const year = now.getFullYear();
+                const month = String(now.getMonth() + 1).padStart(2, '0');
+                params.start_date = `${year}-${month}-01`;
             } else if (timeFilter === 'custom') {
                 if (startDate) params.start_date = startDate;
                 if (endDate) params.end_date = endDate;
@@ -1177,12 +1198,19 @@ export function FinancePage({ currentUser, initialTab = 'income', onTabChange }:
             // Parallelize fetching transactions and summary
             // For transactions, we need the type filter
             // For summary, we DON'T want the type filter because we want counts for BOTH tabs
+            const summaryParams: any = { ...params };
+            delete summaryParams.page;
+            delete summaryParams.limit;
+
             const [transactionsRes, summaryRes] = await Promise.all([
                 transactionsApi.getAll({ ...params, type: activeTab }),
-                transactionsApi.getSummary(params)
+                transactionsApi.getSummary(summaryParams)
             ]);
 
             setTransactions(transactionsRes.data.data?.transactions || []);
+            const pag = transactionsRes.data.data?.pagination;
+            setTotalPages(pag?.totalPages || 1);
+            setTotalCount(pag?.total || 0);
             setSummary(summaryRes.data.data || {
                 totalIncome: 0,
                 totalExpense: 0,
@@ -1198,7 +1226,7 @@ export function FinancePage({ currentUser, initialTab = 'income', onTabChange }:
         } finally {
             setLoading(false);
         }
-    }, [activeTab, statusFilter, searchTerm, fundFilter, categoryFilter, timeFilter, startDate, endDate]);
+    }, [activeTab, statusFilter, searchTerm, fundFilter, categoryFilter, timeFilter, startDate, endDate, page, creatorFilter, employeeFilter, payerName, payerCode, payerPhone]);
 
     useEffect(() => {
         fetchTransactions();
@@ -1308,8 +1336,52 @@ export function FinancePage({ currentUser, initialTab = 'income', onTabChange }:
         }
     };
 
-    const incomeTransactions = transactions.filter(t => t.type === 'income');
-    const expenseTransactions = transactions.filter(t => t.type === 'expense');
+    const matchesSidebarFilters = (t: Transaction) => {
+        const norm = (val?: string | null) =>
+            (val || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+        if (creatorFilter.trim()) {
+            const q = norm(creatorFilter.trim());
+            const creatorName = norm(t.created_by_user?.name);
+            if (!creatorName.includes(q)) return false;
+        }
+        if (employeeFilter.trim()) {
+            const q = norm(employeeFilter.trim());
+            const creatorName = norm(t.created_by_user?.name);
+            const approverName = norm(t.approved_by_user?.name);
+            const notesStr = norm(t.notes);
+            if (!creatorName.includes(q) && !approverName.includes(q) && !notesStr.includes(q)) return false;
+        }
+        if (payerName.trim()) {
+            const q = norm(payerName.trim());
+            const custName = norm(t.order?.customer?.name);
+            const notesStr = norm(t.notes);
+            const empName = norm(t.created_by_user?.name);
+            if (payerType === 'employee') {
+                if (!empName.includes(q) && !notesStr.includes(q)) return false;
+            } else {
+                if (!custName.includes(q) && !notesStr.includes(q)) return false;
+            }
+        }
+        if (payerCode.trim()) {
+            const q = norm(payerCode.trim());
+            const codeMatch = norm(t.order_code) || norm(t.order?.order_code);
+            const txCode = norm(t.code);
+            const notesStr = norm(t.notes);
+            if (!codeMatch.includes(q) && !txCode.includes(q) && !notesStr.includes(q)) return false;
+        }
+        if (payerPhone.trim()) {
+            const q = payerPhone.trim().replace(/\s+/g, '');
+            const custPhone = (t.order?.customer?.phone || '').replace(/\s+/g, '');
+            const notesStr = (t.notes || '').replace(/\s+/g, '');
+            if (!custPhone.includes(q) && !notesStr.includes(q)) return false;
+        }
+        return true;
+    };
+
+    const filteredTransactions = transactions.filter(matchesSidebarFilters);
+    const incomeTransactions = filteredTransactions.filter(t => t.type === 'income');
+    const expenseTransactions = filteredTransactions.filter(t => t.type === 'expense');
     const currentTransactions = activeTab === 'income' ? incomeTransactions : expenseTransactions;
 
     return (
@@ -1442,11 +1514,21 @@ export function FinancePage({ currentUser, initialTab = 'income', onTabChange }:
                     <div className="space-y-4">
                         <div className="space-y-2 text-sm">
                             <Label className="text-[12px] font-black uppercase text-slate-400 tracking-wider">Người tạo</Label>
-                            <Input placeholder="Tài khoản tạo" className="h-9 font-medium" />
+                            <Input
+                                placeholder="Tài khoản tạo"
+                                className="h-9 font-medium"
+                                value={creatorFilter}
+                                onChange={(e) => setCreatorFilter(e.target.value)}
+                            />
                         </div>
                         <div className="space-y-2 text-sm">
                             <Label className="text-[12px] font-black uppercase text-slate-400 tracking-wider">Nhân viên</Label>
-                            <Input placeholder="Chọn nhân viên" className="h-9 font-medium" />
+                            <Input
+                                placeholder="Chọn nhân viên"
+                                className="h-9 font-medium"
+                                value={employeeFilter}
+                                onChange={(e) => setEmployeeFilter(e.target.value)}
+                            />
                         </div>
                     </div>
 
@@ -1466,9 +1548,24 @@ export function FinancePage({ currentUser, initialTab = 'income', onTabChange }:
                             </SelectContent>
                         </Select>
                         <div className="space-y-2 pt-1">
-                            <Input placeholder="Tên người nộp/nhận" className="h-9 text-xs" />
-                            <Input placeholder="Mã người nộp/nhận" className="h-9 text-xs" />
-                            <Input placeholder="Điện thoại" className="h-9 text-xs" />
+                            <Input
+                                placeholder="Tên người nộp/nhận"
+                                className="h-9 text-xs"
+                                value={payerName}
+                                onChange={(e) => setPayerName(e.target.value)}
+                            />
+                            <Input
+                                placeholder="Mã người nộp/nhận / Mã HĐ"
+                                className="h-9 text-xs"
+                                value={payerCode}
+                                onChange={(e) => setPayerCode(e.target.value)}
+                            />
+                            <Input
+                                placeholder="Điện thoại"
+                                className="h-9 text-xs"
+                                value={payerPhone}
+                                onChange={(e) => setPayerPhone(e.target.value)}
+                            />
                         </div>
                     </div>
 
@@ -1692,6 +1789,32 @@ export function FinancePage({ currentUser, initialTab = 'income', onTabChange }:
                             </TabsContent>
                         </div>
                     </Tabs>
+
+                    {totalPages > 1 && (
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-t bg-slate-50/70 px-4 py-3 text-xs text-slate-600">
+                            <span>
+                                Hiển thị {currentTransactions.length} / {totalCount} phiếu (Trang {page}/{totalPages})
+                            </span>
+                            <div className="flex items-center gap-2">
+                                <Button
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={page <= 1 || loading}
+                                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                                >
+                                    Trang trước
+                                </Button>
+                                <Button
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={page >= totalPages || loading}
+                                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                                >
+                                    Trang sau
+                                </Button>
+                            </div>
+                        </div>
+                    )}
                 </Card>
             </div>
 

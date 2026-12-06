@@ -11,7 +11,7 @@ import {
     ShoppingBag, Tag, FileText, Package, Truck, Wrench, Camera,
     User as UserIcon, MessageSquare, BookOpen,
     History, Save, Loader2, Heart, ShieldCheck, ClipboardList, Sparkles,
-    ThumbsUp, ThumbsDown, Calendar, XCircle, Maximize2, Clock, ChevronDown, Receipt, X
+    ThumbsUp, ThumbsDown, Calendar, XCircle, Maximize2, Clock, ChevronDown, Receipt, X, RotateCcw
 } from 'lucide-react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { WorkflowLogDetailDialog } from '@/components/orders/workflow/WorkflowLogDetailDialog';
@@ -412,6 +412,19 @@ export function ProductDetailDialog({
         return preferred.length > 0 ? preferred : users.filter((u) => !!u.name?.trim());
     }, [users]);
 
+    const afterSaleStaffUsers = useMemo(() => {
+        const preferred = users.filter((u) =>
+            ['sale', 'sales', 'manager', 'admin'].includes(u.role)
+        );
+        if (preferred.length > 0) return preferred;
+        const nonTech = users.filter((u) => u.role !== 'technician' && !!u.name?.trim());
+        return nonTech.length > 0 ? nonTech : users.filter((u) => !!u.name?.trim());
+    }, [users]);
+
+    const [returnToTechOpen, setReturnToTechOpen] = useState(false);
+    const [returnToTechReason, setReturnToTechReason] = useState('');
+    const [returningToTech, setReturningToTech] = useState(false);
+
     const [mentionSearch, setMentionSearch] = useState('');
     const [showMentionList, setShowMentionList] = useState(false);
     const [mentionInputType, setMentionInputType] = useState<'step3_technician_name' | null>(null);
@@ -515,7 +528,7 @@ export function ProductDetailDialog({
                 delivery_type: (item as any)?.delivery_type || order.delivery_type || 'ship',
                 delivery_carrier: (item as any)?.delivery_carrier || order.delivery_carrier || '',
                 delivery_code: (item as any)?.delivery_code || order.delivery_code || '',
-                delivery_fee: order.delivery_fee || 0,
+                delivery_fee: Number((item as any)?.sales_step_data?.after2_delivery_fee) || 0,
                 aftersale_return_user_name: order.aftersale_return_user_name || '',
                 delivery_address: order.delivery_address || '',
                 delivery_notes: order.delivery_notes || '',
@@ -987,6 +1000,118 @@ export function ProductDetailDialog({
                 } as any));
             }
 
+            // Nếu shop trả phí ship ở bước giao hàng: xác thực phiếu chi hiện có hoặc tạo PHIẾU CHI TRƯỚC khi cập nhật/chuyển bước (fail-closed + idempotent)
+            let shippingExpenseStepPatch: Record<string, unknown> = {};
+            const currentItemForStepData = (group?.product || group?.services?.[0]) as any;
+            const baseSalesStepData = {
+                ...(currentItemForStepData?.sales_step_data || {}),
+                ...(formData.sales_step_data || {}),
+            };
+            const existingAfter2ShipTxId = (baseSalesStepData as any)?.after2_shipping_expense_transaction_id;
+            const existingAfter2ShipTxCode = (baseSalesStepData as any)?.after2_shipping_expense_transaction_code;
+            const recordedAfter2ShipFee = (baseSalesStepData as any)?.after2_delivery_fee;
+            const requestedDeliveryFee = Number(formData.delivery_fee) || 0;
+
+            if (order && (roomId.startsWith('after2') || roomId.startsWith('after4'))) {
+                if (existingAfter2ShipTxId || requestedDeliveryFee > 0) {
+                    const [{ transactionsApi }, { reconcileAfter2ShippingExpenseVoucher }] = await Promise.all([
+                        import('@/lib/api'),
+                        import('../shippingExpenseVoucher'),
+                    ]);
+                    const idempotencyKey = `after2_shipping_fee:${order.id}:${itemId || product?.id || 'order'}`;
+                    try {
+                        const voucherResult = await reconcileAfter2ShippingExpenseVoucher({
+                            existingTxId: existingAfter2ShipTxId,
+                            existingTxCode: existingAfter2ShipTxCode,
+                            recordedFee: recordedAfter2ShipFee,
+                            requestedFee: requestedDeliveryFee,
+                            formatAmount: formatCurrency,
+                            fetchTransactionById: async (txId: string) => {
+                                try {
+                                    const res = await transactionsApi.getById(txId);
+                                    return {
+                                        transaction: res.data?.data?.transaction || null,
+                                        notFound: !res.data?.data?.transaction,
+                                    };
+                                } catch (err: any) {
+                                    if (err?.response?.status === 404) {
+                                        return { transaction: null, notFound: true };
+                                    }
+                                    throw err;
+                                }
+                            },
+                            createTransaction: async () => {
+                                const txRes = await transactionsApi.create({
+                                    type: 'expense',
+                                    category: 'Phí ship giao hàng',
+                                    amount: requestedDeliveryFee,
+                                    notes: `Phí ship giao đồ cho đơn ${order.order_code || order.id}${formData.delivery_carrier ? `. Đơn vị VC: ${formData.delivery_carrier}` : ''}`,
+                                    order_id: order.id,
+                                    order_code: order.order_code,
+                                    order_product_id: product?.id,
+                                    date: new Date().toISOString().split('T')[0],
+                                    payment_method: (formData as any).delivery_payment_method || 'cash',
+                                    status: 'approved',
+                                    metadata: {
+                                        source: 'after2_delivery_shipping_fee',
+                                        idempotency_key: idempotencyKey,
+                                        item_id: itemId,
+                                        product_name: productName,
+                                        delivery_carrier: formData.delivery_carrier || null,
+                                        delivery_code: formData.delivery_code || null,
+                                    },
+                                });
+                                return {
+                                    transaction: txRes.data?.data?.transaction || null,
+                                    deduplicated: Boolean((txRes.data?.data as any)?.deduplicated),
+                                };
+                            },
+                        });
+
+                        if (!voucherResult.ok) {
+                            toast.error(voucherResult.errorMessage);
+                            return;
+                        }
+
+                        shippingExpenseStepPatch = { ...voucherResult.patch };
+                        if (voucherResult.persistMarker) {
+                            const mergedWithMarker = {
+                                ...baseSalesStepData,
+                                ...shippingExpenseStepPatch,
+                                ...(roomId.startsWith('after2')
+                                    ? { after2_accessories_returned_checked: !!(formData as any).accessories_returned_checked }
+                                    : {}),
+                            };
+                            if (itemId) {
+                                const isCustomerTarget = !!(
+                                    product?.is_customer_item ||
+                                    (product as any)?.product_code ||
+                                    (product as any)?.item_code ||
+                                    !!product
+                                );
+                                const persistApi = isCustomerTarget
+                                    ? orderProductsApi.updateAfterSaleData(itemId, { sales_step_data: mergedWithMarker })
+                                    : orderItemsApi.updateAfterSaleData(itemId, { sales_step_data: mergedWithMarker });
+                                await persistApi;
+                            }
+                            setFormData((prev) => ({ ...prev, sales_step_data: mergedWithMarker }));
+                        }
+
+                        if (voucherResult.createdNew) {
+                            toast.success(`Đã tạo phiếu chi phí ship${voucherResult.transactionCode ? ` (${voucherResult.transactionCode})` : ''}`);
+                        }
+                    } catch (error: any) {
+                        console.error('Lỗi xác thực, tạo hoặc lưu phiếu chi ship:', error);
+                        const errMsg =
+                            error?.response?.data?.message ||
+                            error?.message ||
+                            'Không thể xác thực hoặc tạo phiếu chi phí ship. Vui lòng thử lại trước khi chuyển bước.';
+                        toast.error(errMsg);
+                        return;
+                    }
+                }
+            }
+
             if ((isAftersale || isCareFlow) && onUpdateItemAfterSaleData) {
                 const selectedIds = isDebtConfirm
                     ? Object.keys(debtReceiptsByProduct)
@@ -1114,10 +1239,9 @@ export function ProductDetailDialog({
             }
 
             if (itemId && roomId.startsWith('after2')) {
-                const item = (group?.product || group?.services?.[0]) as any;
-                const existingStepData = item?.sales_step_data || {};
                 await orderItemsApi.updateSalesStepData(itemId, {
-                    ...existingStepData,
+                    ...baseSalesStepData,
+                    ...shippingExpenseStepPatch,
                     after2_accessories_returned_checked: !!(formData as any).accessories_returned_checked,
                 });
             }
@@ -1177,22 +1301,6 @@ export function ProductDetailDialog({
                         toast.error('Lỗi khi tạo phiếu thu nợ. Vui lòng thử lại trước khi chuyển bước.');
                         return;
                     }
-                }
-            }
-
-            // Nếu có phí ship và đang ở các bước liên quan đến giao hàng thì tạo phiếu thu
-            if (formData.delivery_fee && formData.delivery_fee > 0 && order && (roomId.startsWith('after2') || roomId.startsWith('after4'))) {
-                const { ordersApi } = await import('@/lib/api');
-                try {
-                    await ordersApi.createPayment(order.id, {
-                        content: 'Phí giao hàng',
-                        amount: formData.delivery_fee,
-                        notes: `Phí ship giao đồ cho đơn ${order.order_code || order.id}${formData.delivery_carrier ? `. Đơn vị VC: ${formData.delivery_carrier}` : ''}`,
-                        payment_method: (formData as any).delivery_payment_method || 'cash',
-                    });
-                    toast.success('Đã tạo phiếu thu cho phí ship');
-                } catch (error) {
-                    console.error('Lỗi tạo phiếu thu ship:', error);
                 }
             }
 
@@ -2361,8 +2469,8 @@ export function ProductDetailDialog({
                                                     className="bg-white h-9"
                                                     value={formData.aftersale_receiver_name || ''}
                                                     onValueChange={(val) => setFormData(prev => ({ ...prev, aftersale_receiver_name: val }))}
-                                                    users={users}
-                                                    placeholder="Chọn nhân viên..."
+                                                    users={afterSaleStaffUsers}
+                                                    placeholder="Chọn nhân viên Sale..."
                                                     disabled={isInputDisabled}
                                                 />
                                             </div>
@@ -2830,7 +2938,7 @@ export function ProductDetailDialog({
                                                                             className="h-9 bg-white"
                                                                             value={formData.delivery_staff_name || ''}
                                                                             onValueChange={(val) => setFormData(prev => ({ ...prev, delivery_staff_name: val }))}
-                                                                            users={users}
+                                                                            users={afterSaleStaffUsers}
                                                                             disabled={isInputDisabled}
                                                                         />
                                                                     </div>
@@ -2858,7 +2966,7 @@ export function ProductDetailDialog({
                                                                             className="h-9 bg-white"
                                                                             value={formData.delivery_creator_name || ''}
                                                                             onValueChange={(val) => setFormData(prev => ({ ...prev, delivery_creator_name: val }))}
-                                                                            users={users}
+                                                                            users={afterSaleStaffUsers}
                                                                             disabled={isInputDisabled}
                                                                         />
                                                                     </div>
@@ -2942,10 +3050,11 @@ export function ProductDetailDialog({
                                                                     
                                                                     <div className="grid grid-cols-2 gap-4">
                                                                         <div className="space-y-2">
-                                                                            <Label className="text-xs font-bold text-gray-500 uppercase">Phí Ship</Label>
+                                                                            <Label className="text-xs font-bold text-gray-500 uppercase">Phí Ship (Shop trả — Phiếu chi)</Label>
                                                                             <Input
                                                                                 type="text"
-                                                                                placeholder="0"
+                                                                                placeholder="Để trống nếu khách tự trả"
+                                                                                disabled={Boolean((formData.sales_step_data as any)?.after2_shipping_expense_transaction_id)}
                                                                                 value={formData.delivery_fee ? formData.delivery_fee.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".") : ""}
                                                                                 onChange={(e) => {
                                                                                     const val = e.target.value.replace(/\./g, "");
@@ -2954,6 +3063,15 @@ export function ProductDetailDialog({
                                                                                     }
                                                                                 }}
                                                                             />
+                                                                            {(formData.sales_step_data as any)?.after2_shipping_expense_transaction_id ? (
+                                                                                <p className="text-[10px] text-emerald-700 leading-snug font-medium">
+                                                                                    Đã tạo phiếu chi {(formData.sales_step_data as any)?.after2_shipping_expense_transaction_code || ''} ({formatCurrency(Number((formData.sales_step_data as any)?.after2_delivery_fee || formData.delivery_fee || 0))}). Nếu cần thay đổi số tiền, vui lòng sửa/hủy phiếu chi trong Sổ quỹ.
+                                                                                </p>
+                                                                            ) : (
+                                                                                <p className="text-[10px] text-amber-700 leading-snug">
+                                                                                    Chỉ điền khi shop chịu phí ship (hệ thống tự tạo phiếu chi). Khách tự trả thì để trống.
+                                                                                </p>
+                                                                            )}
                                                                         </div>
                                                                         <div className="space-y-2">
                                                                             <Label className="text-xs font-bold text-gray-500 uppercase">PT Thanh toán Ship</Label>
@@ -3203,11 +3321,138 @@ export function ProductDetailDialog({
                                                     ? 'Lưu & chuyển Kiểm nợ'
                                                     : 'Cập nhật thông tin'}
                                             </Button>
+                                            {isAftersale && !roomId.startsWith('after4') && (
+                                                <Button
+                                                    type="button"
+                                                    variant="outline"
+                                                    className="w-full h-10 mt-2 border-amber-300 text-amber-800 hover:bg-amber-50 rounded-xl font-bold text-xs"
+                                                    onClick={() => {
+                                                        setReturnToTechReason('');
+                                                        setReturnToTechOpen(true);
+                                                    }}
+                                                    disabled={saving || returningToTech}
+                                                >
+                                                    <RotateCcw className="h-4 w-4 mr-2" />
+                                                    Khách chưa ưng — Trả về phòng kỹ thuật cũ làm lại
+                                                </Button>
+                                            )}
                                         </div>
                                     )}
 
                                     {isAftersale && (
-                                        <div className="flex flex-col min-h-0 gap-3 pt-4 md:pt-6 border-t mt-2 md:mt-4" style={{ overflowAnchor: 'none' }}>
+                                        <div className="flex flex-col min-h-0 gap-4 pt-4 md:pt-6 border-t mt-2 md:mt-4" style={{ overflowAnchor: 'none' }}>
+                                            {/* Tóm tắt thông tin các bước After Sale trước đó */}
+                                            {(roomId.startsWith('after1_debt') || roomId.startsWith('after2') || roomId.startsWith('after3')) && (
+                                                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+                                                    <div className="flex items-center gap-2">
+                                                        <ClipboardList className="h-3.5 w-3.5 text-slate-600" />
+                                                        <h4 className="font-semibold text-xs uppercase tracking-[0.15em] text-slate-600">
+                                                            Thông tin các bước trước
+                                                        </h4>
+                                                    </div>
+
+                                                    {/* Bước 1: Ảnh hoàn thiện */}
+                                                    <div className="rounded-lg bg-white border border-slate-100 p-2.5 space-y-1.5 text-xs">
+                                                        <div className="flex items-center justify-between gap-2">
+                                                            <span className="font-bold text-purple-700">1. Ảnh hoàn thiện</span>
+                                                            <span className="text-[11px] text-slate-500">
+                                                                Người chụp: <strong className="text-slate-700">{formData.aftersale_receiver_name || '—'}</strong>
+                                                            </span>
+                                                        </div>
+                                                        {completionImages.length > 0 ? (
+                                                            <div className="flex flex-wrap gap-1.5 pt-1">
+                                                                {completionImages.slice(0, 6).map((url, idx) => (
+                                                                    <a
+                                                                        key={`prev-comp-${idx}`}
+                                                                        href={url}
+                                                                        target="_blank"
+                                                                        rel="noopener noreferrer"
+                                                                        className="block h-12 w-12 rounded-md overflow-hidden border border-slate-200 bg-slate-100"
+                                                                    >
+                                                                        <img src={(isDriveUrl(url) ? getDriveThumbnailUrl(url) : url) || url} alt="" className="h-full w-full object-cover" />
+                                                                    </a>
+                                                                ))}
+                                                            </div>
+                                                        ) : (
+                                                            <p className="text-[11px] text-slate-400 italic">Chưa có ảnh hoàn thiện</p>
+                                                        )}
+                                                    </div>
+
+                                                    {/* Bước 2: Kiểm nợ */}
+                                                    {(roomId.startsWith('after2') || roomId.startsWith('after3')) && (
+                                                        <div className="rounded-lg bg-white border border-slate-100 p-2.5 space-y-1 text-xs">
+                                                            <div className="flex items-center justify-between gap-2">
+                                                                <span className="font-bold text-indigo-700">2. Kiểm nợ</span>
+                                                                <span className="text-[11px] text-slate-500">
+                                                                    Xác nhận: <strong className="text-slate-700">{formData.debt_checked ? (formData.debt_checked_by_name || 'Đã xác nhận') : 'Chưa xác nhận'}</strong>
+                                                                </span>
+                                                            </div>
+                                                            {formData.debt_checked_notes && (
+                                                                <p className="text-[11px] text-slate-600">Ghi chú: {formData.debt_checked_notes}</p>
+                                                            )}
+                                                        </div>
+                                                    )}
+
+                                                    {/* Bước 3: Đóng gói & Giao hàng */}
+                                                    {roomId.startsWith('after3') && (
+                                                        <div className="rounded-lg bg-white border border-slate-100 p-2.5 space-y-1.5 text-xs">
+                                                            <div className="flex items-center justify-between gap-2">
+                                                                <span className="font-bold text-blue-700">3. Đóng gói & Giao hàng</span>
+                                                                <span className="text-[11px] text-slate-500">
+                                                                    Hình thức: <strong className="text-slate-700">{formData.delivery_type === 'pickup' ? 'Khách qua lấy' : 'Gửi ship'}</strong>
+                                                                </span>
+                                                            </div>
+                                                            <div className="grid grid-cols-2 gap-1 text-[11px] text-slate-600">
+                                                                {formData.delivery_type === 'pickup' ? (
+                                                                    <span>NV giao đồ: <strong>{formData.delivery_staff_name || '—'}</strong></span>
+                                                                ) : (
+                                                                    <>
+                                                                        <span>NV tạo đơn: <strong>{formData.delivery_creator_name || '—'}</strong></span>
+                                                                        <span>ĐVVC: <strong>{formData.delivery_carrier || '—'}</strong></span>
+                                                                        {formData.delivery_code && <span>Mã vận đơn: <strong>{formData.delivery_code}</strong></span>}
+                                                                    </>
+                                                                )}
+                                                                {formData.delivery_received_at && (
+                                                                    <span>Thời gian: <strong>{formatDateTime(formData.delivery_received_at)}</strong></span>
+                                                                )}
+                                                            </div>
+                                                            {packagingImages.length > 0 && (
+                                                                <div className="flex flex-wrap gap-1.5 pt-1">
+                                                                    {packagingImages.slice(0, 6).map((url, idx) => (
+                                                                        <a
+                                                                            key={`prev-pack-${idx}`}
+                                                                            href={url}
+                                                                            target="_blank"
+                                                                            rel="noopener noreferrer"
+                                                                            className="block h-12 w-12 rounded-md overflow-hidden border border-slate-200 bg-slate-100"
+                                                                        >
+                                                                            <img src={(isDriveUrl(url) ? getDriveThumbnailUrl(url) : url) || url} alt="" className="h-full w-full object-cover" />
+                                                                        </a>
+                                                                    ))}
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            )}
+
+                                            {/* Lịch sử thay đổi — luôn hiển thị để sale/quản lý xem được lịch sử các bước trước */}
+                                            <div className="flex flex-col min-h-0">
+                                                <div className="flex items-center gap-2 mb-2">
+                                                    <History className="h-3.5 w-3.5 text-slate-500" />
+                                                    <h4 className="font-semibold text-xs uppercase tracking-[0.2em] text-slate-500">
+                                                        Lịch sử thay đổi ({roomLogs.length})
+                                                    </h4>
+                                                </div>
+                                                <div className="flex-1 min-h-0 max-h-[200px] md:max-h-[260px] overflow-y-auto touch-pan-y overscroll-y-contain bg-white rounded-xl border border-gray-200 p-3">
+                                                    <div className="space-y-3">
+                                                        {roomLogs.length > 0 ? roomLogs.map(renderLogItem) : (
+                                                            <div className="text-center py-6 text-gray-400 italic text-[11px]">Chưa có lịch sử thay đổi</div>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                            </div>
+
                                             <button
                                                 type="button"
                                                 className="flex items-center gap-2 text-left w-full"
@@ -3220,31 +3465,16 @@ export function ProductDetailDialog({
                                                 <ChevronDown className={cn("h-4 w-4 text-gray-400 transition-transform", internalChatOpen && "rotate-180")} />
                                             </button>
                                             {internalChatOpen && (
-                                                <>
-                                                    <div className="flex flex-col min-h-0 max-h-[280px] md:min-h-[220px]">
-                                                        <ProductChat
-                                                            orderId={order?.id || ''}
-                                                            entityId={entityId}
-                                                            entityType={entityType}
-                                                            roomId={roomId}
-                                                            currentUserId={currentUserId}
-                                                            highlightMessageId={highlightMessageId}
-                                                        />
-                                                    </div>
-                                                    <div className="flex flex-col min-h-0">
-                                                        <div className="flex items-center gap-2 mb-2">
-                                                            <History className="h-3.5 w-3.5 text-gray-400" />
-                                                            <h4 className="font-semibold text-xs uppercase tracking-[0.2em] text-gray-400">Lịch sử thay đổi</h4>
-                                                        </div>
-                                                        <div className="flex-1 min-h-0 max-h-[180px] md:max-h-[240px] overflow-y-auto touch-pan-y overscroll-y-contain bg-white rounded-xl border border-gray-100 p-3">
-                                                            <div className="space-y-3">
-                                                                {roomLogs.length > 0 ? roomLogs.map(renderLogItem) : (
-                                                                    <div className="text-center py-8 text-gray-400 italic text-[11px]">Chưa có lịch sử thay đổi</div>
-                                                                )}
-                                                            </div>
-                                                        </div>
-                                                    </div>
-                                                </>
+                                                <div className="flex flex-col min-h-0 max-h-[280px] md:min-h-[220px]">
+                                                    <ProductChat
+                                                        orderId={order?.id || ''}
+                                                        entityId={entityId}
+                                                        entityType={entityType}
+                                                        roomId={roomId}
+                                                        currentUserId={currentUserId}
+                                                        highlightMessageId={highlightMessageId}
+                                                    />
+                                                </div>
                                             )}
                                         </div>
                                     )}
@@ -3935,6 +4165,72 @@ export function ProductDetailDialog({
                             {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'GỬI YÊU CẦU'}
                         </Button>
                     </div>
+                </DialogContent>
+            </Dialog>
+
+            {/* Dialog Trả sản phẩm về phòng kỹ thuật cũ làm lại (Khách chưa ưng) */}
+            <Dialog open={returnToTechOpen} onOpenChange={setReturnToTechOpen}>
+                <DialogContent className="sm:max-w-[440px]">
+                    <DialogHeader>
+                        <DialogTitle className="flex items-center gap-2 text-amber-800">
+                            <RotateCcw className="h-5 w-5" />
+                            Trả về phòng kỹ thuật cũ làm lại
+                        </DialogTitle>
+                        <DialogDescription className="text-xs">
+                            Sản phẩm <strong>{productName}</strong> sẽ quay lại đúng phòng kỹ thuật gần nhất để hoàn thiện lại. Khi kỹ thuật bấm hoàn thành, sản phẩm sẽ tự quay lại bước Ảnh hoàn thiện (After Sale).
+                        </DialogDescription>
+                    </DialogHeader>
+                    <div className="space-y-2 py-2">
+                        <Label className="text-xs font-bold text-gray-600 uppercase">Lý do / Yêu cầu làm lại</Label>
+                        <Textarea
+                            value={returnToTechReason}
+                            onChange={(e) => setReturnToTechReason(e.target.value)}
+                            placeholder="VD: Khách đến xem chưa ưng phần viền/màu, yêu cầu chỉnh lại..."
+                            className="min-h-[84px] text-xs"
+                        />
+                    </div>
+                    <DialogFooter className="gap-2">
+                        <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setReturnToTechOpen(false)}
+                            disabled={returningToTech}
+                        >
+                            Hủy
+                        </Button>
+                        <Button
+                            size="sm"
+                            className="bg-amber-600 hover:bg-amber-700 text-white font-bold"
+                            disabled={returningToTech}
+                            onClick={async () => {
+                                const targetId = product?.id || services[0]?.id;
+                                if (!targetId) return;
+                                setReturningToTech(true);
+                                try {
+                                    const isCustomerItem = !!(
+                                        product?.is_customer_item ||
+                                        (product as any)?.product_code ||
+                                        (product as any)?.item_code
+                                    );
+                                    const res = isCustomerItem
+                                        ? await orderProductsApi.returnToTech(targetId, { reason: returnToTechReason.trim() || undefined })
+                                        : await orderItemsApi.returnToTech(targetId, { reason: returnToTechReason.trim() || undefined });
+                                    toast.success(res.data?.message || 'Đã trả sản phẩm về phòng kỹ thuật cũ');
+                                    setReturnToTechOpen(false);
+                                    if (onReloadOrder) await onReloadOrder();
+                                    onOpenChange(false);
+                                    if (setActiveTab) setActiveTab('workflow');
+                                } catch (err: any) {
+                                    toast.error(err?.response?.data?.message || err?.message || 'Không thể trả sản phẩm về phòng kỹ thuật');
+                                } finally {
+                                    setReturningToTech(false);
+                                }
+                            }}
+                        >
+                            {returningToTech ? <Loader2 className="h-4 w-4 animate-spin mr-1.5" /> : <RotateCcw className="h-4 w-4 mr-1.5" />}
+                            Xác nhận trả kỹ thuật
+                        </Button>
+                    </DialogFooter>
                 </DialogContent>
             </Dialog>
         </DialogContent>

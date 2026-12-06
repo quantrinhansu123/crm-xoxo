@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
     Plus, Search, Edit, Trash2, Eye, Phone, Mail, MapPin,
@@ -645,7 +645,7 @@ function CustomerDetailDialog({
 
 export function CustomersPage() {
     const navigate = useNavigate();
-    const { customers, loading, error, fetchCustomers, createCustomer, updateCustomer, deleteCustomer } = useCustomers();
+    const { customers, loading, error, pagination, fetchCustomers, createCustomer, updateCustomer, deleteCustomer } = useCustomers();
     const { employees, fetchEmployees } = useEmployees();
     const { createInteraction, fetchInteractions } = useInteractions();
 
@@ -656,17 +656,35 @@ export function CustomersPage() {
     const [showContactDialog, setShowContactDialog] = useState(false);
     const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
 
-    // Fetch data on mount
+    const buildCustomerQuery = useCallback(() => ({
+        limit: 1000,
+        search: searchTerm.trim() || undefined,
+        type: typeFilter !== 'all' ? typeFilter : undefined,
+        status: statusFilter !== 'all' ? statusFilter : undefined,
+    }), [searchTerm, typeFilter, statusFilter]);
+
+    // Fetch employees on mount
     useEffect(() => {
-        fetchCustomers();
         fetchEmployees();
-    }, [fetchCustomers, fetchEmployees]);
+    }, [fetchEmployees]);
+
+    // Fetch customers with server-side search + high limit so all customers stay in sync with orders
+    useEffect(() => {
+        const timer = window.setTimeout(() => {
+            fetchCustomers(buildCustomerQuery());
+        }, searchTerm ? 250 : 0);
+        return () => window.clearTimeout(timer);
+    }, [fetchCustomers, buildCustomerQuery, searchTerm]);
 
     const filteredCustomers = customers.filter(c => {
-        const matchesSearch = c.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-            (c.code && c.code.toLowerCase().includes(searchTerm.toLowerCase())) ||
-            c.phone.includes(searchTerm) ||
-            (c.email && c.email.toLowerCase().includes(searchTerm.toLowerCase()));
+        const q = searchTerm.trim().toLowerCase();
+        const matchesSearch = !q ||
+            (c.name || '').toLowerCase().includes(q) ||
+            (c.code && c.code.toLowerCase().includes(q)) ||
+            (c.phone || '').includes(searchTerm.trim()) ||
+            (c.zalo_phone && c.zalo_phone.includes(searchTerm.trim())) ||
+            (c.customer_zalo_phone && c.customer_zalo_phone.includes(searchTerm.trim())) ||
+            (c.email && c.email.toLowerCase().includes(q));
         const matchesType = typeFilter === 'all' || c.type === typeFilter;
         const matchesStatus = statusFilter === 'all' || c.status === statusFilter;
         return matchesSearch && matchesType && matchesStatus;
@@ -677,7 +695,7 @@ export function CustomersPage() {
         try {
             await createCustomer(data);
             toast.success('Đã thêm khách hàng mới!');
-            await fetchCustomers();
+            await fetchCustomers(buildCustomerQuery());
         } catch (error) {
             const message = error instanceof Error ? error.message : 'Lỗi khi tạo khách hàng';
             toast.error(message);
@@ -690,7 +708,7 @@ export function CustomersPage() {
         try {
             await updateCustomer(selectedCustomer.id, data);
             toast.success('Đã cập nhật khách hàng!');
-            await fetchCustomers();
+            await fetchCustomers(buildCustomerQuery());
         } catch (error) {
             const message = error instanceof Error ? error.message : 'Lỗi khi cập nhật khách hàng';
             toast.error(message);
@@ -703,7 +721,7 @@ export function CustomersPage() {
         try {
             await deleteCustomer(id);
             toast.success('Đã xóa khách hàng!');
-            await fetchCustomers();
+            await fetchCustomers(buildCustomerQuery());
         } catch {
             toast.error('Lỗi khi xóa khách hàng');
         }
@@ -723,7 +741,7 @@ export function CustomersPage() {
     };
 
     // Stats
-    const totalCustomers = customers.length;
+    const totalCustomers = pagination.total || customers.length;
     const activeCustomers = customers.filter(c => c.status === 'active').length;
     const totalSpent = customers.reduce((sum, c) => sum + (c.total_spent || 0), 0);
     const avgSpent = totalCustomers > 0 ? totalSpent / totalCustomers : 0;

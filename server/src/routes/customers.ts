@@ -24,18 +24,23 @@ const router = Router();
 // Get all customers
 router.get('/', authenticate, async (req: AuthenticatedRequest, res, next) => {
     try {
-        const { type, status, search, page = 1, limit = 20 } = req.query;
-        const offset = (Number(page) - 1) * Number(limit);
+        const { type, status, search, page = 1, limit = 100 } = req.query;
+        const pageNum = Math.max(1, Number(page) || 1);
+        const limitNum = Math.min(1000, Math.max(1, Number(limit) || 100));
+        const offset = (pageNum - 1) * limitNum;
 
         let query = supabaseAdmin
             .from('customers')
             .select('*, assigned_user:users!customers_assigned_to_fkey(id, name, email)', { count: 'exact' })
             .order('created_at', { ascending: false })
-            .range(offset, offset + Number(limit) - 1);
+            .range(offset, offset + limitNum - 1);
 
         if (type) query = query.eq('type', type);
         if (status) query = query.eq('status', status);
-        if (search) query = query.or(`name.ilike.%${search}%,phone.ilike.%${search}%,email.ilike.%${search}%`);
+        const searchStr = typeof search === 'string' ? search.trim() : '';
+        if (searchStr) {
+            query = query.or(`name.ilike.%${searchStr}%,phone.ilike.%${searchStr}%,email.ilike.%${searchStr}%,code.ilike.%${searchStr}%`);
+        }
 
         const { data: customers, error, count } = await query;
 

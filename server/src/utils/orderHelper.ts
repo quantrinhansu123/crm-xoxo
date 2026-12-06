@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '../config/supabase.js';
+import { applyOrderDiscount, getOrderDiscountMultiplier } from './orderDiscountHelper.js';
 
 /**
  * Đồng bộ paid_amount / công nợ đơn từ nguồn còn hiệu lực:
@@ -289,6 +290,10 @@ export async function recordCommissions(orderId: string): Promise<void> {
             .select(`
                 id, 
                 order_code, 
+                subtotal,
+                discount,
+                discount_type,
+                discount_value,
                 total_amount, 
                 sales_id,
                 sales:users!orders_sales_id_fkey(id, name, commission)
@@ -330,7 +335,7 @@ export async function recordCommissions(orderId: string): Promise<void> {
                 for (const service of services as any[]) {
                     const technicians = service.technicians || [];
                     const salesPeople = service.sales || [];
-                    const servicePrice = service.unit_price || 0;
+                    const servicePrice = applyOrderDiscount(service.unit_price || 0, order);
 
                     // A. Record Sales Commissions
                     for (const s of salesPeople) {
@@ -401,8 +406,9 @@ export async function recordCommissions(orderId: string): Promise<void> {
         if (oiError) {
             console.error('[Commission] Error fetching V1 items:', oiError.message);
         } else if (orderItems) {
+            const discountMult = getOrderDiscountMultiplier(order);
             for (const item of orderItems) {
-                const itemTotalPrice = item.total_price || 0;
+                const itemTotalPrice = applyOrderDiscount(item.total_price || 0, order);
 
                 // A. Record Sales Commissions
                 const salesPeople = (item as any).sales || [];
@@ -431,15 +437,16 @@ export async function recordCommissions(orderId: string): Promise<void> {
                     const note = `Hoa hồng KTV cho hạng mục ${item.item_name} (Đơn ${order.order_code} - V1)`;
                     if (hasCommission(item.technician_id, 'service', note)) continue;
 
+                    const discountedTechComm = Math.floor((Number(item.commission_tech_amount) || 0) * discountMult);
                     const { error: techCommError } = await supabaseAdmin
                         .from('commissions')
                         .insert({
                             user_id: item.technician_id,
                             order_id: order.id,
                             commission_type: 'service',
-                            amount: item.commission_tech_amount,
+                            amount: discountedTechComm,
                             percentage: item.commission_tech_rate,
-                            base_amount: item.total_price,
+                            base_amount: itemTotalPrice,
                             status: 'pending',
                             notes: note
                         });
@@ -447,7 +454,7 @@ export async function recordCommissions(orderId: string): Promise<void> {
                     if (techCommError) {
                         console.error(`[Commission] Error recording V1 tech commission for ${item.technician_id}:`, techCommError.message);
                     } else {
-                        console.log(`[Commission] Recorded V1 Tech commission for ${item.technician_id}: ${item.commission_tech_amount}`);
+                        console.log(`[Commission] Recorded V1 Tech commission for ${item.technician_id}: ${discountedTechComm}`);
                     }
                 }
             }

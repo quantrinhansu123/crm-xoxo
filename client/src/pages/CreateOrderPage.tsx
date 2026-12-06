@@ -284,6 +284,8 @@ interface CustomerProduct {
     due_at?: string;
     services: Array<{
         id: string;
+        /** Existing order_product_services.id row UUID when editing an order (preserves identity across duplicate services) */
+        order_product_service_id?: string;
         type: 'service' | 'package';
         name: string;
         price: number;
@@ -446,6 +448,8 @@ export function CreateOrderPage() {
     // Sản phẩm bán kèm (từ danh mục, không gắn dịch vụ)
     interface AddOnProduct {
         id: string;
+        /** Existing order_items.id row UUID when editing an order (preserves identity across edits) */
+        order_item_id?: string;
         name: string;
         price: number;
         quantity: number;
@@ -477,7 +481,7 @@ export function CreateOrderPage() {
             setLoading(true);
             try {
                 const promises: Promise<any>[] = [
-                    fetchCustomers({ status: 'active' }),
+                    fetchCustomers({ status: 'active', limit: 1000 }),
                     fetchProducts({ status: 'active' }),
                     fetchServices({ status: 'active' }),
                     fetchPackages(),
@@ -524,6 +528,17 @@ export function CreateOrderPage() {
 
 
                 // Map Customer Items (order_products + services)
+                const normalizeSurcharges = (list: any): Surcharge[] =>
+                    Array.isArray(list)
+                        ? list.map((s: any) => ({
+                              id: s?.id || generateTempId(),
+                              type: s?.type || 'other',
+                              label: s?.label || 'Phụ phí',
+                              value: Number(s?.value) || 0,
+                              isPercent: Boolean(s?.isPercent ?? s?.is_percent),
+                          }))
+                        : [];
+
                 const customerItems: CustomerProduct[] = (order.customer_items || []).map((item: any) => ({
                     id: item.id,
                     name: item.name,
@@ -533,11 +548,15 @@ export function CreateOrderPage() {
                     size: item.size || '',
                     material: item.material || '',
                     condition_before: item.condition_before || '',
-                    images: item.images || [],
+                    images: Array.isArray(item.images) ? item.images : [],
                     notes: item.notes || '',
                     due_at: item.due_at ? new Date(item.due_at).toISOString().split('T')[0] : '',
+                    surcharges: normalizeSurcharges(item.surcharges),
                     services: (item.services || []).map((s: any) => ({
                         id: s.service_id || s.package_id || s.id,
+                        order_product_service_id:
+                            s.order_product_service_id ||
+                            (s.id && !String(s.id).startsWith('temp_') ? s.id : undefined),
                         type: s.item_type,
                         name: s.item_name,
                         price: s.unit_price,
@@ -558,9 +577,13 @@ export function CreateOrderPage() {
                 // Map Sale Items (add-on products)
                 const saleItems: AddOnProduct[] = (order.sale_items || []).map((item: any) => ({
                     id: item.product_id || item.id,
+                    order_item_id:
+                        item.order_item_id ||
+                        (item.id && !String(item.id).startsWith('temp_') ? item.id : undefined),
                     name: item.item_name,
                     price: item.unit_price,
                     quantity: item.quantity,
+                    surcharges: normalizeSurcharges(item.surcharges),
                     sales: (item.sales || []).map((s: any) => ({
                         id: s.sale_id || s.id,
                         name: s.sale?.name || 'Unknown',
@@ -577,8 +600,8 @@ export function CreateOrderPage() {
                         id: generateTempId(),
                         type: s.type,
                         label: s.label,
-                        value: s.value,
-                        isPercent: s.is_percent
+                        value: Number(s.value) || 0,
+                        isPercent: Boolean(s.isPercent ?? s.is_percent)
                     })));
                 }
 
@@ -1462,13 +1485,23 @@ export function CreateOrderPage() {
         (sum, p) => sum + p.services.reduce((ss, s) => ss + (s.deposit_amount || 0), 0),
         0
     );
-    const remainingDebt = total - (totalServiceDeposits > 0 ? totalServiceDeposits : paidAmount);
+    // Khi tạo đơn mới có dịch vụ, số tiền đã thanh toán luôn đồng bộ đúng với tổng tiền cọc dịch vụ
+    // Tránh giữ lại paidAmount cũ (VD: 14đ) khi người dùng xóa trắng ô cọc hoặc khôi phục nháp
+    const effectivePaidAmount =
+        hasServices && !isEditMode
+            ? totalServiceDeposits
+            : totalServiceDeposits > 0
+                ? totalServiceDeposits
+                : paidAmount;
+    const remainingDebt = Math.max(0, total - effectivePaidAmount);
 
     useEffect(() => {
-        if (totalServiceDeposits > 0) {
+        if (hasServices && !isEditMode) {
+            setPaidAmount(totalServiceDeposits);
+        } else if (totalServiceDeposits > 0) {
             setPaidAmount(totalServiceDeposits);
         }
-    }, [totalServiceDeposits]);
+    }, [totalServiceDeposits, hasServices, isEditMode]);
 
     // Helper to format number with dots for display
     const formatInputCurrency = (value: number): string => {
@@ -1598,7 +1631,7 @@ export function CreateOrderPage() {
                             </div>
                             <div>
                                 <p className="text-xs text-muted-foreground">Đã thanh toán</p>
-                                <p className="font-bold text-green-600">{formatCurrency(paidAmount)}</p>
+                                <p className="font-bold text-green-600">{formatCurrency(effectivePaidAmount)}</p>
                             </div>
                             <div>
                                 <p className="text-xs text-muted-foreground">Còn nợ</p>
@@ -1653,7 +1686,13 @@ export function CreateOrderPage() {
         setConfirmDialogOpen(false);
         try {
             const effectiveDepositTotal =
-                totalServiceDeposits > 0 ? totalServiceDeposits : paidAmount > 0 ? paidAmount : 0;
+                hasServices && !isEditMode
+                    ? totalServiceDeposits
+                    : totalServiceDeposits > 0
+                        ? totalServiceDeposits
+                        : paidAmount > 0
+                            ? paidAmount
+                            : 0;
 
             const productsForSubmit =
                 effectiveDepositTotal > 0 && totalServiceDeposits === 0
@@ -1706,6 +1745,10 @@ export function CreateOrderPage() {
                         surcharge_amount: surchargeAmount,
                             services: p.services.map(s => ({
                                 id: s.id.startsWith('temp_') ? undefined : s.id,
+                                order_product_service_id:
+                                    s.order_product_service_id && !s.order_product_service_id.startsWith('temp_')
+                                        ? s.order_product_service_id
+                                        : undefined,
                                 type: s.type,
                                 name: s.name,
                                 price: s.price,
@@ -1731,6 +1774,10 @@ export function CreateOrderPage() {
                         return ssum + (s.isPercent ? Math.round(basePrice * (s.value || 0) / 100) : (s.value || 0));
                     }, 0);
                     return {
+                        order_item_id:
+                            a.order_item_id && !a.order_item_id.startsWith('temp_')
+                                ? a.order_item_id
+                                : undefined,
                         product_id: a.id,
                         name: a.name,
                         unit_price: a.price,

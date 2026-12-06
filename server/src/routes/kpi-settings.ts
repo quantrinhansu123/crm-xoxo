@@ -2,6 +2,13 @@ import { Router } from 'express';
 import { supabaseAdmin } from '../config/supabase.js';
 import { ApiError } from '../middleware/errorHandler.js';
 import { authenticate, AuthenticatedRequest, requireManager } from '../middleware/auth.js';
+import {
+    createEmployeeKpiAssignmentsBatchAtomic,
+    getKpiAssignmentIdempotencyStatus,
+    reconcileOrFenceKpiAssignmentOperationAtomic,
+    withPayrollAdvanceSyncLock,
+    type BatchCreateEmployeeKpiAssignmentItem,
+} from '../utils/payrollBatchCommit.js';
 
 const router = Router();
 
@@ -451,164 +458,181 @@ router.get('/employee-assignments', authenticate, requireManager, async (req: Au
     }
 });
 
-// POST /api/kpi/employee-assignments - Create/update KPI assignments
-router.post('/employee-assignments', authenticate, requireManager, async (req: AuthenticatedRequest, res, next) => {
+// GET /api/kpi/employee-assignments/idempotency/:key - Read-only durable operation status check
+router.get('/employee-assignments/idempotency/:key', authenticate, requireManager, async (req: AuthenticatedRequest, res, next) => {
     try {
-        const { assignments } = req.body;
-        // assignments: [{ employee_id, policy_id, assignment_type, compensation_bucket }]
-
-        if (!assignments || !Array.isArray(assignments) || assignments.length === 0) {
-            throw new ApiError('Thiếu danh sách gán (assignments)', 400);
-        }
-
-        const results: any[] = [];
-        const errors: any[] = [];
-
-        for (const assignment of assignments) {
-            try {
-                const { employee_id, policy_id, assignment_type = 'primary', compensation_bucket } = assignment;
-
-                if (!employee_id || !policy_id) {
-                    errors.push({ employee_id, error: 'Thiếu employee_id hoặc policy_id' });
-                    continue;
-                }
-
-                if (!['primary', 'secondary'].includes(assignment_type)) {
-                    errors.push({ employee_id, error: 'assignment_type phải là primary hoặc secondary' });
-                    continue;
-                }
-
-                const VALID_BUCKETS = ['teamlead_sale', 'teamlead_tech', 'manager_store', 'marketing', 'sale_personal', 'technician_personal', 'general'];
-                if (compensation_bucket && !VALID_BUCKETS.includes(compensation_bucket)) {
-                    errors.push({ employee_id, error: 'compensation_bucket không hợp lệ' });
-                    continue;
-                }
-
-                // Validate policy exists
-                const { data: policy } = await supabaseAdmin
-                    .from('kpi_policies')
-                    .select('id, code, role')
-                    .eq('id', policy_id)
-                    .eq('is_active', true)
-                    .single();
-
-                if (!policy) {
-                    errors.push({ employee_id, error: 'Chính sách KPI không tồn tại hoặc không active' });
-                    continue;
-                }
-
-                // If primary: deactivate existing primary for this employee first
-                if (assignment_type === 'primary') {
-                    await supabaseAdmin
-                        .from('employee_kpi_assignments')
-                        .update({ is_active: false, effective_to: new Date().toISOString().split('T')[0] })
-                        .eq('employee_id', employee_id)
-                        .eq('assignment_type', 'primary')
-                        .eq('is_active', true);
-                }
-
-                // Derive compensation_bucket if not provided
-                // More specific codes must be checked before general ones (TEAMLEAD_SALE before SALE)
-                const bucket = compensation_bucket || (
-                    policy.code.includes('TEAMLEAD_SALE') ? 'teamlead_sale' :
-                    policy.code.includes('LEAD_KYTHUAT') ? 'teamlead_tech' :
-                    policy.code.includes('QUANLY') ? 'manager_store' :
-                    policy.code.includes('MARKETING') ? 'marketing' :
-                    policy.code.includes('SALE') ? 'sale_personal' :
-                    policy.code.includes('KYTHUAT') ? 'technician_personal' :
-                    'general'
-                );
-
-                // Insert new assignment
-                const { data: newAssignment, error: insertError } = await supabaseAdmin
-                    .from('employee_kpi_assignments')
-                    .insert({
-                        employee_id,
-                        policy_id,
-                        assignment_type,
-                        compensation_bucket: bucket,
-                        effective_from: new Date().toISOString().split('T')[0],
-                        is_active: true,
-                        assigned_by: req.user?.id || null
-                    })
-                    .select()
-                    .single();
-
-                if (insertError) {
-                    errors.push({ employee_id, error: insertError.message });
-                    continue;
-                }
-
-                // Backward compat: sync users.kpi_policy_id for primary assignments
-                if (assignment_type === 'primary') {
-                    await supabaseAdmin
-                        .from('users')
-                        .update({ kpi_policy_id: policy_id })
-                        .eq('id', employee_id);
-                }
-
-                results.push(newAssignment);
-            } catch (err: any) {
-                errors.push({ employee_id: assignment.employee_id, error: err.message });
-            }
-        }
+        const status = await getKpiAssignmentIdempotencyStatus(supabaseAdmin, {
+            idempotencyKey: req.params.key,
+            actorId: req.user?.id || null,
+        });
 
         res.json({
             status: 'success',
-            data: {
-                created: results.length,
-                errors: errors.length,
-                results,
-                errors_detail: errors
-            }
+            data: status,
         });
     } catch (error) {
         next(error);
     }
 });
 
-// DELETE /api/kpi/employee-assignments/:id - Deactivate an assignment
+// POST /api/kpi/employee-assignments/idempotency/:key/fence - Linearizable server-side reconciliation or fencing
+router.post('/employee-assignments/idempotency/:key/fence', authenticate, requireManager, async (req: AuthenticatedRequest, res, next) => {
+    try {
+        const result = await reconcileOrFenceKpiAssignmentOperationAtomic(supabaseAdmin, {
+            idempotencyKey: req.params.key,
+            actorId: req.user?.id || null,
+        });
+
+        res.json({
+            status: 'success',
+            data: result,
+        });
+    } catch (error) {
+        next(error);
+    }
+});
+
+// POST /api/kpi/employee-assignments - Create/update/remove KPI assignments (atomic, durably idempotent batch)
+router.post('/employee-assignments', authenticate, requireManager, async (req: AuthenticatedRequest, res, next) => {
+    try {
+        const rawAssignments = req.body?.assignments ?? [];
+        const rawRemovals = req.body?.removals ?? [];
+        // assignments: [{ employee_id, policy_id, assignment_type?, compensation_bucket?, effective_from? }]
+        // removals: [assignment_id, ...]
+
+        if (!Array.isArray(rawAssignments) || !Array.isArray(rawRemovals)) {
+            throw new ApiError('assignments và removals phải là mảng hợp lệ', 400);
+        }
+        if (rawAssignments.length === 0 && rawRemovals.length === 0) {
+            throw new ApiError('Thiếu danh sách gán (assignments) hoặc danh sách gỡ (removals)', 400);
+        }
+
+        const rawHeaderKey = req.header('Idempotency-Key') ?? req.header('X-Idempotency-Key');
+        const hasHeaderKey = rawHeaderKey !== undefined;
+        const hasBodyKey =
+            req.body &&
+            Object.prototype.hasOwnProperty.call(req.body, 'idempotency_key') &&
+            req.body.idempotency_key !== undefined &&
+            req.body.idempotency_key !== null;
+        const headerKey = hasHeaderKey ? String(rawHeaderKey).trim() : '';
+        const bodyKey =
+            hasBodyKey && typeof req.body.idempotency_key === 'string'
+                ? req.body.idempotency_key.trim()
+                : '';
+
+        if (hasHeaderKey && (!headerKey || headerKey.length > 255)) {
+            throw new ApiError('Idempotency-Key header không hợp lệ (không được để trống và tối đa 255 ký tự)', 400);
+        }
+        if (hasBodyKey && (typeof req.body.idempotency_key !== 'string' || !bodyKey || bodyKey.length > 255)) {
+            throw new ApiError('idempotency_key không hợp lệ (phải là chuỗi không rỗng và tối đa 255 ký tự)', 400);
+        }
+        if (headerKey && bodyKey && headerKey !== bodyKey) {
+            throw new ApiError('Idempotency-Key header và body idempotency_key không khớp', 400);
+        }
+        const idempotencyKey = headerKey || bodyKey || null;
+
+        // Preserve pure client intent (do NOT query mutable kpi_policies.code before idempotency replay).
+        // Normalization, duplicate-primary/pair rejection, client-intent SHA-256 hashing, pre-lookup replay,
+        // and in-RPC compensation_bucket derivation on non-replayed writes are enforced inside
+        // createEmployeeKpiAssignmentsBatchAtomic + migration 20260809.
+        const preparedAssignments: BatchCreateEmployeeKpiAssignmentItem[] = rawAssignments.map((assignment: any, idx: number) => {
+            if (!assignment || typeof assignment !== 'object') {
+                throw new ApiError(`Mục gán KPI #${idx + 1} không hợp lệ`, 400);
+            }
+            return {
+                employee_id: assignment.employee_id,
+                policy_id: assignment.policy_id,
+                assignment_type: assignment.assignment_type ?? 'primary',
+                compensation_bucket: assignment.compensation_bucket ?? null,
+                effective_from: assignment.effective_from ?? null,
+            };
+        });
+
+        const { results, removedIds, replayed } = await createEmployeeKpiAssignmentsBatchAtomic(supabaseAdmin, {
+            assignments: preparedAssignments,
+            removals: rawRemovals,
+            assignedBy: req.user?.id || null,
+            idempotencyKey,
+        });
+
+        res.json({
+            status: 'success',
+            data: {
+                created: results.length,
+                removed: removedIds.length,
+                errors: 0,
+                results,
+                removed_ids: removedIds,
+                errors_detail: [],
+                replayed,
+            },
+        });
+    } catch (error) {
+        next(error);
+    }
+});
+
+// DELETE /api/kpi/employee-assignments/:id - Idempotently deactivate an assignment
 router.delete('/employee-assignments/:id', authenticate, requireManager, async (req: AuthenticatedRequest, res, next) => {
     try {
         const { id } = req.params;
 
-        // Get the assignment first
-        const { data: assignment, error: fetchError } = await supabaseAdmin
-            .from('employee_kpi_assignments')
-            .select('id, employee_id, assignment_type, policy_id, is_active')
-            .eq('id', id)
-            .single();
+        const result = await withPayrollAdvanceSyncLock(async () => {
+            // Get the assignment first
+            const { data: assignment, error: fetchError } = await supabaseAdmin
+                .from('employee_kpi_assignments')
+                .select('id, employee_id, assignment_type, policy_id, is_active')
+                .eq('id', id)
+                .maybeSingle();
 
-        if (fetchError || !assignment) {
-            throw new ApiError('Không tìm thấy assignment', 404);
-        }
+            if (fetchError) {
+                if (fetchError.code === '22P02') {
+                    throw new ApiError('Mã assignment không hợp lệ', 400);
+                }
+                throw new ApiError('Lỗi kiểm tra assignment: ' + fetchError.message, 500);
+            }
 
-        if (!assignment.is_active) {
-            throw new ApiError('Assignment đã được deactivate', 400);
-        }
+            if (!assignment) {
+                throw new ApiError('Không tìm thấy assignment', 404);
+            }
 
-        // Deactivate the assignment
-        const { error: updateError } = await supabaseAdmin
-            .from('employee_kpi_assignments')
-            .update({
-                is_active: false,
-                effective_to: new Date().toISOString().split('T')[0]
-            })
-            .eq('id', id);
+            // Idempotent retry: already deactivated assignment succeeds instead of returning 400
+            if (!assignment.is_active) {
+                return { alreadyDeactivated: true };
+            }
 
-        if (updateError) throw new ApiError('Lỗi khi xóa assignment: ' + updateError.message, 500);
+            // Deactivate the assignment
+            const { error: updateError } = await supabaseAdmin
+                .from('employee_kpi_assignments')
+                .update({
+                    is_active: false,
+                    effective_to: new Date().toISOString().split('T')[0]
+                })
+                .eq('id', id);
 
-        // Backward compat: if primary was removed, clear users.kpi_policy_id
-        if (assignment.assignment_type === 'primary') {
-            await supabaseAdmin
-                .from('users')
-                .update({ kpi_policy_id: null })
-                .eq('id', assignment.employee_id);
-        }
+            if (updateError) throw new ApiError('Lỗi khi xóa assignment: ' + updateError.message, 500);
+
+            // Backward compat: if primary was removed, clear users.kpi_policy_id only if it still points to this policy
+            if (assignment.assignment_type === 'primary') {
+                const { error: userSyncErr } = await supabaseAdmin
+                    .from('users')
+                    .update({ kpi_policy_id: null })
+                    .eq('id', assignment.employee_id)
+                    .eq('kpi_policy_id', assignment.policy_id);
+                if (userSyncErr) {
+                    throw new ApiError('Lỗi đồng bộ users.kpi_policy_id khi gỡ assignment: ' + userSyncErr.message, 500);
+                }
+            }
+
+            return { alreadyDeactivated: false };
+        });
 
         res.json({
             status: 'success',
-            message: 'Đã gỡ KPI assignment'
+            message: 'Đã gỡ KPI assignment',
+            data: {
+                already_deactivated: result.alreadyDeactivated,
+            },
         });
     } catch (error) {
         next(error);

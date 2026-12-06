@@ -1,4 +1,16 @@
 import { supabaseAdmin } from '../config/supabase.js';
+import { ApiError } from '../middleware/errorHandler.js';
+import { isMissingRelationError } from './commissionCalculator.js';
+
+/**
+ * Parse a KPI commission factor while preserving valid `0` (0% commission!).
+ * Only null, undefined, empty string, or non-finite values fall back to `fallback` (default 100).
+ */
+export function resolveKpiCommissionFactor(value: unknown, fallback = 100): number {
+    if (value === null || value === undefined || value === '') return fallback;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+}
 
 export interface KpiPayrollResult {
     primary: {
@@ -35,21 +47,31 @@ export async function resolveEmployeeKpiForPayroll(
 
     try {
         // Fetch all locked KPI records for this employee+month
-        const { data: kpiRecords } = await supabaseAdmin
+        const { data: kpiRecords, error: kpiRecordsErr } = await supabaseAdmin
             .from('kpi_monthly')
             .select('*, policy:kpi_policies(id, code, name, compensation_rules)')
             .eq('employee_id', employeeId)
             .eq('month_key', monthKey)
             .eq('status', 'locked');
 
+        if (kpiRecordsErr) {
+            if (isMissingRelationError(kpiRecordsErr)) return defaultResult;
+            throw new ApiError('Lỗi đọc KPI tháng đã khóa của nhân viên: ' + kpiRecordsErr.message, 500);
+        }
+
         if (!kpiRecords || kpiRecords.length === 0) return defaultResult;
 
         // Fetch active assignments for this employee
-        const { data: empAssignments } = await supabaseAdmin
+        const { data: empAssignments, error: empAssignmentsErr } = await supabaseAdmin
             .from('employee_kpi_assignments')
             .select('policy_id, assignment_type, compensation_bucket')
             .eq('employee_id', employeeId)
             .eq('is_active', true);
+
+        if (empAssignmentsErr) {
+            if (isMissingRelationError(empAssignmentsErr)) return defaultResult;
+            throw new ApiError('Lỗi đọc phân bổ KPI của nhân viên: ' + empAssignmentsErr.message, 500);
+        }
 
         const assignmentMap = new Map(
             (empAssignments || []).map((a: any) => [a.policy_id, a])
@@ -68,7 +90,7 @@ export async function resolveEmployeeKpiForPayroll(
                 rank: primaryKpi?.rank || null,
                 bonus: Number(primaryKpi?.kpi_bonus_amount) || 0,
                 penalty: Number(primaryKpi?.kpi_penalty_amount) || 0,
-                commissionFactor: Number(primaryKpi?.kpi_commission_factor) || 100,
+                commissionFactor: resolveKpiCommissionFactor(primaryKpi?.kpi_commission_factor, 100),
             },
             secondaryDetails: [],
             teamleadBonus: 0,
@@ -101,15 +123,19 @@ export async function resolveEmployeeKpiForPayroll(
                 rank: secKpi.rank || null,
                 bonus,
                 penalty: Number(secKpi.kpi_penalty_amount) || 0,
-                commission_factor: Number(secKpi.kpi_commission_factor) || 100,
+                commission_factor: resolveKpiCommissionFactor(secKpi.kpi_commission_factor, 100),
                 bucket: assignment?.compensation_bucket || 'secondary_general',
             });
         }
 
         return result;
     } catch (err) {
+        if (err instanceof ApiError) throw err;
         console.error('[kpiPayrollResolver] resolveEmployeeKpiForPayroll error:', err);
-        return defaultResult;
+        throw new ApiError(
+            'Lỗi tổng hợp KPI cho bảng lương: ' + (err instanceof Error ? err.message : String(err)),
+            500
+        );
     }
 }
 

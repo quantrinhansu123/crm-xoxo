@@ -547,16 +547,59 @@ export function useKPI() {
         }
     }, []);
 
-    const batchAssignPolicies = useCallback(async (assignments: Array<{ employee_id: string; policy_id: string | null }>) => {
+    const getAssignmentOperationStatus = useCallback(async (idempotencyKey: string) => {
+        const response = await kpiApi.getAssignmentOperationStatus(idempotencyKey);
+        return (response.data?.data || response.data) as {
+            found: boolean;
+            status?: 'committed' | 'fenced';
+            idempotencyKey?: string;
+            requestHash?: string;
+            responsePayload?: { results?: any[]; removed_ids?: string[] };
+            createdAt?: string;
+        };
+    }, []);
+
+    const fenceAssignmentOperation = useCallback(async (idempotencyKey: string) => {
+        const response = await kpiApi.fenceAssignmentOperation(idempotencyKey);
+        return (response.data?.data || response.data) as {
+            outcome: 'committed' | 'fenced';
+            idempotencyKey: string;
+            requestHash?: string;
+            responsePayload?: { results?: any[]; removed_ids?: string[] };
+            createdAt?: string;
+        };
+    }, []);
+
+    const batchAssignPolicies = useCallback(async (
+        assignments: Array<{
+            employee_id: string;
+            policy_id: string | null;
+            assignment_type?: 'primary' | 'secondary';
+            compensation_bucket?: string;
+        }>,
+        idempotencyKey?: string,
+        removals?: string[],
+        options?: { silentToast?: boolean }
+    ) => {
         try {
-            const response = await kpiApi.batchAssignPolicies({ assignments });
+            const response = await kpiApi.batchAssignPolicies({ assignments, removals }, idempotencyKey);
             const data = response.data?.data || response.data;
-            const updated = (data as any)?.created || 0;
-            const errors = (data as any)?.errors || 0;
-            toast.success(`Đã gán KPI cho ${updated} nhân sự${errors > 0 ? `, ${errors} lỗi` : ''}`);
+            if (!options?.silentToast) {
+                const updated = (data as any)?.created || 0;
+                const removed = (data as any)?.removed || 0;
+                const errors = (data as any)?.errors || 0;
+                const parts: string[] = [];
+                if (updated > 0) parts.push(`đã gán ${updated} KPI`);
+                if (removed > 0) parts.push(`đã gỡ ${removed} KPI`);
+                toast.success(
+                    `${parts.length > 0 ? parts.join(', ') : 'Đã lưu thay đổi KPI'}${errors > 0 ? `, ${errors} lỗi` : ''}`
+                );
+            }
             return data;
         } catch (err: any) {
-            toast.error(err.response?.data?.message || 'Lỗi khi gán chính sách KPI');
+            if (!options?.silentToast) {
+                toast.error(err.response?.data?.message || 'Lỗi khi gán chính sách KPI');
+            }
             throw err;
         }
     }, []);
@@ -605,6 +648,6 @@ export function useKPI() {
         createAdjustment,
 
         // Employee assignments
-        fetchEmployeeAssignments, batchAssignPolicies, removeAssignment,
+        fetchEmployeeAssignments, getAssignmentOperationStatus, fenceAssignmentOperation, batchAssignPolicies, removeAssignment,
     };
 }

@@ -465,68 +465,151 @@ export function UpsellManagementPage() {
             getFirstImage(req.metadata?.photos);
     };
 
-    const OrderSnapshot = ({ title, order, customerItems = [], saleItems = [], totalAmount, accent }: { title: string; order?: any; customerItems?: any[]; saleItems?: any[]; totalAmount: number; accent: 'slate' | 'fuchsia' }) => (
-        <Card className={cn('border shadow-sm overflow-hidden', accent === 'fuchsia' ? 'border-fuchsia-100' : 'border-slate-200')}>
-            <CardHeader className={cn('py-3 px-4 border-b', accent === 'fuchsia' ? 'bg-fuchsia-50' : 'bg-white')}>
-                <CardTitle className="text-sm font-black text-slate-800">{title}</CardTitle>
-                <CardDescription className="text-xs">
-                    {order?.order_code || getOrderCode(selectedTicket)} · {order?.customer?.name || selectedTicket?.customer?.name || '—'}
-                </CardDescription>
-            </CardHeader>
-            <CardContent className="p-4 space-y-4 bg-white">
-                <div className="grid grid-cols-2 gap-3 text-xs">
-                    <div>
-                        <p className="text-[10px] font-bold text-slate-400 uppercase">Tạm tính</p>
-                        <p className="font-bold text-slate-700">{formatCurrency(Number(order?.subtotal_amount) || totalAmount)}</p>
-                    </div>
-                    <div>
-                        <p className="text-[10px] font-bold text-slate-400 uppercase">Tổng tiền</p>
-                        <p className={cn('font-black', accent === 'fuchsia' ? 'text-fuchsia-700' : 'text-slate-900')}>{formatCurrency(totalAmount)}</p>
-                    </div>
-                    <div>
-                        <p className="text-[10px] font-bold text-slate-400 uppercase">Giảm giá</p>
-                        <p className="font-bold text-slate-700">{formatCurrency(Number(order?.discount) || Number(order?.discount_amount) || 0)}</p>
-                    </div>
-                    <div>
-                        <p className="text-[10px] font-bold text-slate-400 uppercase">Đã thanh toán</p>
-                        <p className="font-bold text-slate-700">{formatCurrency(Number(order?.paid_amount) || 0)}</p>
-                    </div>
-                </div>
+    const OrderSnapshot = ({ title, order, customerItems = [], saleItems = [], totalAmount, accent }: { title: string; order?: any; customerItems?: any[]; saleItems?: any[]; totalAmount: number; accent: 'slate' | 'fuchsia' }) => {
+        const orderSubtotal = Number(order?.subtotal) || Number(order?.subtotal_amount) || totalAmount;
+        const orderSurcharges: any[] = Array.isArray(order?.surcharges) ? order.surcharges : [];
+        const orderSurchargesAmount = Number(order?.surcharges_amount) || orderSurcharges.reduce((sum: number, sur: any) => {
+            const isPercent = Boolean(sur?.isPercent ?? sur?.is_percent);
+            const val = Number(sur?.value) || 0;
+            return sum + (isPercent ? Math.round((orderSubtotal * val) / 100) : val);
+        }, 0);
 
-                <div className="space-y-2">
-                    <p className="text-[10px] font-bold text-slate-400 uppercase">Sản phẩm khách gửi</p>
-                    {customerItems.length > 0 ? customerItems.map((item: any, index: number) => (
-                        <div key={item?.id || index} className="rounded-lg border border-slate-100 p-2 text-xs">
-                            <div className="font-bold text-slate-700">{getDisplayName(item)}</div>
-                            {Array.isArray(item?.services) && item.services.length > 0 && (
-                                <div className="mt-1 space-y-1 text-slate-500">
-                                    {item.services.map((service: any, serviceIndex: number) => (
-                                        <div key={service?.id || serviceIndex} className="flex justify-between gap-2">
-                                            <span className="truncate">{service?.name || service?.item_name || 'Dịch vụ'}</span>
-                                            <span className="font-bold">{formatCurrency(Number(service?.price ?? service?.unit_price) || 0)}</span>
-                                        </div>
-                                    ))}
+        const computeSurchargeEntries = (surcharges: any[] | undefined, fallbackAmt: number, baseAmt: number) => {
+            const list: { label: string; amount: number }[] = [];
+            if (Array.isArray(surcharges)) {
+                for (const sur of surcharges) {
+                    const isPercent = Boolean(sur?.isPercent ?? sur?.is_percent);
+                    const val = Number(sur?.value) || 0;
+                    const amt = isPercent ? Math.round((baseAmt * val) / 100) : val;
+                    if (amt > 0) {
+                        list.push({
+                            label: `${sur?.label || sur?.type || 'Phụ phí'}${isPercent ? ` (${val}%)` : ''}`,
+                            amount: amt,
+                        });
+                    }
+                }
+            }
+            if (list.length === 0 && fallbackAmt > 0) {
+                list.push({ label: 'Phụ phí', amount: fallbackAmt });
+            }
+            return list;
+        };
+
+        return (
+            <Card className={cn('border shadow-sm overflow-hidden', accent === 'fuchsia' ? 'border-fuchsia-100' : 'border-slate-200')}>
+                <CardHeader className={cn('py-3 px-4 border-b', accent === 'fuchsia' ? 'bg-fuchsia-50' : 'bg-white')}>
+                    <CardTitle className="text-sm font-black text-slate-800">{title}</CardTitle>
+                    <CardDescription className="text-xs">
+                        {order?.order_code || getOrderCode(selectedTicket)} · {order?.customer?.name || selectedTicket?.customer?.name || '—'}
+                    </CardDescription>
+                </CardHeader>
+                <CardContent className="p-4 space-y-4 bg-white">
+                    <div className="grid grid-cols-2 gap-3 text-xs">
+                        <div>
+                            <p className="text-[10px] font-bold text-slate-400 uppercase">Tạm tính</p>
+                            <p className="font-bold text-slate-700">{formatCurrency(orderSubtotal)}</p>
+                        </div>
+                        <div>
+                            <p className="text-[10px] font-bold text-slate-400 uppercase">Tổng tiền</p>
+                            <p className={cn('font-black', accent === 'fuchsia' ? 'text-fuchsia-700' : 'text-slate-900')}>{formatCurrency(totalAmount)}</p>
+                        </div>
+                        <div>
+                            <p className="text-[10px] font-bold text-slate-400 uppercase">Giảm giá</p>
+                            <p className="font-bold text-slate-700">{formatCurrency(Number(order?.discount) || Number(order?.discount_amount) || 0)}</p>
+                        </div>
+                        <div>
+                            <p className="text-[10px] font-bold text-slate-400 uppercase">Đã thanh toán</p>
+                            <p className="font-bold text-slate-700">{formatCurrency(Number(order?.paid_amount) || 0)}</p>
+                        </div>
+                    </div>
+
+                    {(orderSurcharges.length > 0 || orderSurchargesAmount > 0) && (
+                        <div className="rounded-lg border border-orange-200 bg-orange-50/70 p-2.5 space-y-1 text-xs">
+                            <p className="text-[10px] font-bold text-orange-700 uppercase">Phụ phí đơn hàng</p>
+                            {computeSurchargeEntries(orderSurcharges, orderSurchargesAmount, orderSubtotal).map((entry, idx) => (
+                                <div key={idx} className="flex justify-between gap-2 text-orange-800">
+                                    <span className="truncate">+ {entry.label}</span>
+                                    <span className="font-bold">+{formatCurrency(entry.amount)}</span>
                                 </div>
-                            )}
+                            ))}
                         </div>
-                    )) : <p className="text-xs text-slate-400 italic">Không có</p>}
-                </div>
+                    )}
 
-                <div className="space-y-2">
-                    <p className="text-[10px] font-bold text-slate-400 uppercase">Sản phẩm bán thêm</p>
-                    {saleItems.length > 0 ? saleItems.map((item: any, index: number) => (
-                        <div key={item?.id || index} className="flex items-center justify-between gap-3 rounded-lg border border-slate-100 p-2 text-xs">
-                            <div>
-                                <p className="font-bold text-slate-700">{getDisplayName(item)}</p>
-                                <p className="text-slate-400">SL: {Number(item?.quantity) || 1}</p>
-                            </div>
-                            <p className="font-black text-slate-700">{formatCurrency(getItemTotal(item))}</p>
-                        </div>
-                    )) : <p className="text-xs text-slate-400 italic">Không có</p>}
-                </div>
-            </CardContent>
-        </Card>
-    );
+                    <div className="space-y-2">
+                        <p className="text-[10px] font-bold text-slate-400 uppercase">Sản phẩm khách gửi</p>
+                        {customerItems.length > 0 ? customerItems.map((item: any, index: number) => {
+                            const servicesBase = Array.isArray(item?.services)
+                                ? item.services.reduce((sum: number, s: any) => sum + (Number(s?.price ?? s?.unit_price) || 0), 0)
+                                : 0;
+                            const productSurcharges = computeSurchargeEntries(
+                                item?.surcharges,
+                                Number(item?.surcharge_amount) || 0,
+                                servicesBase
+                            );
+                            return (
+                                <div key={item?.id || index} className="rounded-lg border border-slate-100 p-2 text-xs">
+                                    <div className="font-bold text-slate-700">{getDisplayName(item)}</div>
+                                    {Array.isArray(item?.services) && item.services.length > 0 && (
+                                        <div className="mt-1 space-y-1 text-slate-500">
+                                            {item.services.map((service: any, serviceIndex: number) => (
+                                                <div key={service?.id || serviceIndex} className="flex justify-between gap-2">
+                                                    <span className="truncate">{service?.name || service?.item_name || 'Dịch vụ'}</span>
+                                                    <span className="font-bold">{formatCurrency(Number(service?.price ?? service?.unit_price) || 0)}</span>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    )}
+                                    {productSurcharges.length > 0 && (
+                                        <div className="mt-1.5 pt-1.5 border-t border-orange-100 space-y-1">
+                                            {productSurcharges.map((entry, surIdx) => (
+                                                <div key={surIdx} className="flex justify-between gap-2 text-orange-700">
+                                                    <span className="truncate font-medium">+ {entry.label}</span>
+                                                    <span className="font-bold">+{formatCurrency(entry.amount)}</span>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        }) : <p className="text-xs text-slate-400 italic">Không có</p>}
+                    </div>
+
+                    <div className="space-y-2">
+                        <p className="text-[10px] font-bold text-slate-400 uppercase">Sản phẩm bán thêm</p>
+                        {saleItems.length > 0 ? saleItems.map((item: any, index: number) => {
+                            const baseTotal = getItemTotal(item);
+                            const itemSurcharges = computeSurchargeEntries(
+                                item?.surcharges,
+                                Number(item?.surcharge_amount) || 0,
+                                baseTotal
+                            );
+                            return (
+                                <div key={item?.id || index} className="rounded-lg border border-slate-100 p-2 text-xs space-y-1">
+                                    <div className="flex items-center justify-between gap-3">
+                                        <div>
+                                            <p className="font-bold text-slate-700">{getDisplayName(item)}</p>
+                                            <p className="text-slate-400">SL: {Number(item?.quantity) || 1}</p>
+                                        </div>
+                                        <p className="font-black text-slate-700">{formatCurrency(baseTotal)}</p>
+                                    </div>
+                                    {itemSurcharges.length > 0 && (
+                                        <div className="pt-1 border-t border-orange-100 space-y-0.5">
+                                            {itemSurcharges.map((entry, surIdx) => (
+                                                <div key={surIdx} className="flex justify-between gap-2 text-orange-700">
+                                                    <span className="truncate font-medium">+ {entry.label}</span>
+                                                    <span className="font-bold">+{formatCurrency(entry.amount)}</span>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        }) : <p className="text-xs text-slate-400 italic">Không có</p>}
+                    </div>
+                </CardContent>
+            </Card>
+        );
+    };
 
     if (user && !canApprove) {
         return null;

@@ -258,10 +258,15 @@ export function enrichFinanceWebhookPayload(
     }
 
     // Phiếu chi — đảm bảo field chuẩn
-    if (event === 'payment_voucher.created' || data.type === 'expense') {
+    if (event === 'payment_voucher.created' || data.type === 'expense' || data.transaction_type === 'expense') {
+        enriched.type = 'expense';
+        enriched.transaction_type = 'expense';
         enriched.voucher_code = enriched.voucher_code ?? code;
         enriched.content = enriched.content ?? content;
         enriched.reason = enriched.reason ?? content;
+    } else if (event === 'receipt.created' || event === 'payment.created' || data.type === 'income') {
+        enriched.type = enriched.type ?? 'income';
+        enriched.transaction_type = enriched.transaction_type ?? 'income';
     }
 
     // Hóa đơn / order

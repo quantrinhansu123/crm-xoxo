@@ -151,7 +151,8 @@ export function getGroupAfterSaleStage(group: {
     // Luôn lấy stage của đúng product head — không lấy stage service (tránh 1 SP kéo theo SP khác cùng HĐ)
     if (group.product) {
         const phase = group.product.current_phase;
-        if (phase === 'care' || phase === 'warranty') return null;
+        // Sản phẩm đang ở bước Lên đơn, Phòng kỹ thuật, Chăm sóc hoặc Bảo hành không được hiện ở tab After Sale
+        if (phase === 'sales' || phase === 'workflow' || phase === 'care' || phase === 'warranty') return null;
 
         const after = group.product.after_sale_stage;
         const pStage = group.product.phase_stage;

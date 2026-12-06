@@ -12,7 +12,37 @@ const N8N_WEBHOOK_URL = process.env.N8N_WEBHOOK_URL || '';
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || '';
 const CRM_MASTER_WEBHOOK_URL = process.env.CRM_MASTER_WEBHOOK_URL || 'https://dhsywwqoi.datadex.vn/webhook/crm-master-xoxo';
 
-function createWebhookEventId(): string {
+export function normalizeWebhookUrl(url: string): string {
+    const trimmed = url.trim();
+    if (!trimmed) return '';
+    try {
+        const parsed = new URL(trimmed);
+        // Chỉ scheme và hostname là không phân biệt hoa/thường theo RFC 3986;
+        // giữ nguyên hoa/thường của userinfo, path, query, hash.
+        const userinfo = parsed.username
+            ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
+            : '';
+        const normalizedPath = parsed.pathname.replace(/\/+$/, '') || '/';
+        const portPart = parsed.port ? `:${parsed.port}` : '';
+        return `${parsed.protocol.toLowerCase()}//${userinfo}${parsed.hostname.toLowerCase()}${portPart}${normalizedPath}${parsed.search}${parsed.hash}`;
+    } catch {
+        return trimmed.replace(/\/+$/, '');
+    }
+}
+
+export function isN8nWebhookConfigured(): boolean {
+    return Boolean(N8N_WEBHOOK_URL.trim());
+}
+
+export function areWebhookEndpointsEqual(
+    urlA: string = N8N_WEBHOOK_URL,
+    urlB: string = CRM_MASTER_WEBHOOK_URL
+): boolean {
+    if (!urlA.trim() || !urlB.trim()) return false;
+    return normalizeWebhookUrl(urlA) === normalizeWebhookUrl(urlB);
+}
+
+export function createWebhookEventId(): string {
     const cryptoApi = (globalThis as any).crypto;
     if (cryptoApi?.randomUUID) return cryptoApi.randomUUID();
     return `evt_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;

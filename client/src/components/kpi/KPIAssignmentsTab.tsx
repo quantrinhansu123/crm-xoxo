@@ -1,35 +1,28 @@
-import { useState, useEffect } from 'react';
-import { Save, Search, UserCheck, Loader2, Users, X, PlusCircle } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { Save, Search, UserCheck, Loader2, Users, X, PlusCircle, AlertTriangle } from 'lucide-react';
+import { toast } from 'sonner';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { useAuth } from '@/contexts/AuthContext';
 import { useKPI } from '@/hooks/useKPI';
 import type { EmployeeWithAssignments } from '@/hooks/useKPI';
-
-type PendingChange =
-    | { type: 'set_primary'; employee_id: string; policy_id: string | null }
-    | { type: 'add_secondary'; employee_id: string; policy_id: string; compensation_bucket: string }
-    | { type: 'remove_secondary'; assignment_id: string; employee_id: string };
-
-const BUCKET_MAP: Record<string, string> = {
-    'KPI_TEAMLEAD_SALE': 'teamlead_sale',
-    'KPI_TEAMLEAD_TECH': 'teamlead_tech',
-    'KPI_LEAD_KYTHUAT': 'teamlead_tech',
-    'KPI_MANAGER_STORE': 'manager_store',
-    'KPI_QUANLY_CUAHANG': 'manager_store',
-    'KPI_SALE_FULLTIME': 'sale_personal',
-    'KPI_SALE_PARTTIME': 'sale_personal',
-    'KPI_KYTHUAT_CHINH': 'technician_personal',
-    'KPI_KYTHUAT_PARTTIME': 'technician_personal',
-    'KPI_MARKETING': 'marketing_personal',
-    'KPI_ACCOUNTANT': 'accountant_personal',
-};
-
-function deriveCompensationBucket(policyCode: string): string {
-    return BUCKET_MAP[policyCode] || 'secondary';
-}
+import {
+    executeReconciledKpiAssignmentSave,
+    AbandonedKpiOperationAdoptedError,
+    removeSavedKpiChanges,
+    acquireTabPresenceLock,
+    getBrowserLockManager,
+    getAccountOutboxStorageKey,
+    getBrowserLocalStorage,
+    getOperationsForAccount,
+    getOrCreateBrowserTabId,
+    mergePendingChangesPreservingIntent,
+    reconcilePersistedKpiOperationOnMount,
+    type PendingKpiChange,
+} from '@/lib/kpiAssignmentOutbox';
 
 function policyMatchesEmployee(policy: any, employeeRole: string): boolean {
     const role = String(employeeRole || '').toLowerCase();
@@ -44,27 +37,125 @@ function policyMatchesEmployee(policy: any, employeeRole: string): boolean {
 }
 
 export function KPIAssignmentsTab() {
+    const { user } = useAuth();
+    const accountScope = user?.id || '';
+    return <KPIAssignmentsForAccount key={accountScope} accountScope={accountScope} />;
+}
+
+function KPIAssignmentsForAccount({ accountScope }: { accountScope: string }) {
+    const tabIdRef = useRef<string>(getOrCreateBrowserTabId());
+    const accountActiveRef = useRef(true);
+    useEffect(() => {
+        accountActiveRef.current = true;
+        return () => { accountActiveRef.current = false; };
+    }, []);
+
     const {
         employeeAssignments,
         availablePolicies,
         fetchEmployeeAssignments,
+        getAssignmentOperationStatus,
+        fenceAssignmentOperation,
         batchAssignPolicies,
-        removeAssignment,
         loading,
     } = useKPI();
 
     const [searchTerm, setSearchTerm] = useState('');
     const [roleFilter, setRoleFilter] = useState('all');
-    const [pendingChanges, setPendingChanges] = useState<PendingChange[]>([]);
+    const [pendingChanges, setPendingChanges] = useState<PendingKpiChange[]>([]);
     const [addingSecondaryFor, setAddingSecondaryFor] = useState<string | null>(null);
     const [selectedSecondaryPolicy, setSelectedSecondaryPolicy] = useState<string>('');
     const [saving, setSaving] = useState(false);
+    const [initializing, setInitializing] = useState(true);
+    const savingRef = useRef(false);
+    const [hasUnresolvedOutbox, setHasUnresolvedOutbox] = useState<boolean>(false);
+    const [foreignTabPendingCount, setForeignTabPendingCount] = useState<number>(0);
+    const [storageError, setStorageError] = useState<string | null>(null);
+
+    const refreshOutboxIndicators = () => {
+        if (!accountScope) {
+            setHasUnresolvedOutbox(false);
+            setForeignTabPendingCount(0);
+            return;
+        }
+        try {
+            const ops = getOperationsForAccount(getBrowserLocalStorage(), accountScope);
+            setStorageError(null);
+            setHasUnresolvedOutbox(ops.some((op) => op.ownerTabId === tabIdRef.current));
+            setForeignTabPendingCount(ops.filter((op) => op.ownerTabId !== tabIdRef.current).length);
+        } catch (err: any) {
+            setStorageError(err?.message || 'Bộ nhớ cục bộ trình duyệt không khả dụng.');
+        }
+    };
 
     useEffect(() => {
-        fetchEmployeeAssignments();
-    }, [fetchEmployeeAssignments]);
+        let cancelled = false;
+        let presence: ReturnType<typeof acquireTabPresenceLock> | null = null;
+        try {
+            if (accountScope) presence = acquireTabPresenceLock(getBrowserLockManager(), accountScope, tabIdRef.current);
+        } catch (err: any) {
+            setStorageError(err?.message || "Cross-tab coordination is unavailable");
+        }
+        const init = async () => {
+            if (accountScope && !presence) return;
+            if (presence) {
+                try { await presence.ready; } catch (err: any) { if (!cancelled) setStorageError(err?.message || "Cross-tab coordination is unavailable"); return; }
+            }
+            if (accountScope) {
+                const reconciled = await reconcilePersistedKpiOperationOnMount({
+                    storage: getBrowserLocalStorage(),
+                    lockManager: getBrowserLockManager(),
+                    accountScope,
+                    tabId: tabIdRef.current,
+                    checkOperationStatus: getAssignmentOperationStatus,
+                });
+                if (cancelled) return;
+
+                if (reconciled.status === 'coordination_unavailable') {
+                    setStorageError(reconciled.errorMessage || 'Bộ nhớ cục bộ trình duyệt không khả dụng.');
+                } else {
+                    setStorageError(null);
+                    setForeignTabPendingCount(reconciled.foreignOperationsCount);
+                    if (reconciled.status === 'already_committed') {
+                        setHasUnresolvedOutbox(false);
+                        setPendingChanges([]);
+                        toast.success('Đã tự động đồng bộ thay đổi KPI đã được lưu từ phiên trước');
+                    } else if ((reconciled.status === 'restored' || reconciled.status === 'adopted_abandoned') && reconciled.ownOperation) {
+                        setHasUnresolvedOutbox(true);
+                        setPendingChanges(reconciled.ownOperation.pendingChanges);
+                    } else if (reconciled.status === 'foreign_tab_pending') {
+                        setHasUnresolvedOutbox(false);
+                    } else {
+                        setHasUnresolvedOutbox(false);
+                    }
+                }
+            }
+
+            await fetchEmployeeAssignments();
+        };
+
+        void init().finally(() => { if (!cancelled) setInitializing(false); });
+        return () => {
+            cancelled = true;
+            presence?.release();
+        };
+    }, [accountScope, fetchEmployeeAssignments, getAssignmentOperationStatus]);
+
+    // Coordinate across browser tabs for the same authenticated account
+    useEffect(() => {
+        if (!accountScope || typeof window === 'undefined') return;
+        const storageKey = getAccountOutboxStorageKey(accountScope);
+        const onStorage = (event: StorageEvent) => {
+            if (event.key !== storageKey) return;
+            refreshOutboxIndicators();
+            void fetchEmployeeAssignments();
+        };
+        window.addEventListener('storage', onStorage);
+        return () => window.removeEventListener('storage', onStorage);
+    }, [accountScope, fetchEmployeeAssignments]);
 
     const handlePrimaryChange = (employeeId: string, policyId: string) => {
+        if (savingRef.current || initializing) return;
         setPendingChanges(prev => [
             ...prev.filter(c => !(c.type === 'set_primary' && c.employee_id === employeeId)),
             { type: 'set_primary', employee_id: employeeId, policy_id: policyId === 'none' ? null : policyId },
@@ -72,58 +163,88 @@ export function KPIAssignmentsTab() {
     };
 
     const handleAddSecondary = (employeeId: string) => {
+        if (savingRef.current || initializing) return;
         if (!selectedSecondaryPolicy) return;
-        // Get policy code to derive correct compensation bucket
-        const policy = availablePolicies.find((p: any) => p.id === selectedSecondaryPolicy);
-        const compensationBucket = policy ? deriveCompensationBucket(policy.code) : 'secondary';
-        setPendingChanges(prev => [
-            ...prev,
-            { type: 'add_secondary', employee_id: employeeId, policy_id: selectedSecondaryPolicy, compensation_bucket: compensationBucket },
-        ]);
+        // Record stable client intent only; compensation_bucket is derived inside the RPC on non-replayed writes
+        setPendingChanges(prev => {
+            if (prev.some(c => c.type === 'add_secondary' && c.employee_id === employeeId && c.policy_id === selectedSecondaryPolicy)) {
+                return prev;
+            }
+            return [
+                ...prev,
+                { type: 'add_secondary', employee_id: employeeId, policy_id: selectedSecondaryPolicy },
+            ];
+        });
         setAddingSecondaryFor(null);
         setSelectedSecondaryPolicy('');
     };
 
     const handleRemoveSecondary = (assignmentId: string, employeeId: string) => {
-        setPendingChanges(prev => [
-            ...prev,
-            { type: 'remove_secondary', assignment_id: assignmentId, employee_id: employeeId },
-        ]);
+        if (savingRef.current || initializing) return;
+        setPendingChanges(prev => {
+            if (prev.some(c => c.type === 'remove_secondary' && c.assignment_id === assignmentId)) {
+                return prev;
+            }
+            return [
+                ...prev,
+                { type: 'remove_secondary', assignment_id: assignmentId, employee_id: employeeId },
+            ];
+        });
     };
 
     const handleSave = async () => {
+        if (savingRef.current || initializing) return;
+        savingRef.current = true;
+        const submittedChanges = pendingChanges;
         setSaving(true);
         try {
-            const primaryChanges = pendingChanges.filter(c => c.type === 'set_primary') as Array<{ type: 'set_primary'; employee_id: string; policy_id: string | null }>;
+            const outcome = await executeReconciledKpiAssignmentSave({
+                pendingChanges,
+                employeeAssignments,
+                storage: getBrowserLocalStorage(),
+                lockManager: getBrowserLockManager(),
+                accountScope,
+                tabId: tabIdRef.current,
+                checkOperationStatus: key => {
+                    if (!accountActiveRef.current) throw new Error('Account changed during KPI reconciliation');
+                    return getAssignmentOperationStatus(key);
+                },
+                fenceOrReconcileOperation: key => {
+                    if (!accountActiveRef.current) throw new Error('Account changed during KPI reconciliation');
+                    return fenceAssignmentOperation(key);
+                },
+                submitAtomicBatch: async (payload, idempotencyKey) => {
+                    if (!accountActiveRef.current) throw new Error('Account changed during KPI reconciliation');
+                    const data = await batchAssignPolicies(
+                        payload.assignments,
+                        idempotencyKey,
+                        payload.removals,
+                        { silentToast: true }
+                    );
+                    return (data || {}) as { results?: Array<Record<string, any>>; removed_ids?: string[]; replayed?: boolean };
+                },
+            });
 
-            const assignPrimaryChanges = primaryChanges.filter(c => c.policy_id !== null) as Array<{ type: 'set_primary'; employee_id: string; policy_id: string }>;
-            const unassignPrimaryChanges = primaryChanges.filter(c => c.policy_id === null);
-
-            if (assignPrimaryChanges.length > 0) {
-                await batchAssignPolicies(assignPrimaryChanges.map(c => ({ employee_id: c.employee_id, policy_id: c.policy_id })));
-            }
-
-            for (const change of unassignPrimaryChanges) {
-                const emp = employeeAssignments.find((e: EmployeeWithAssignments) => e.id === change.employee_id);
-                const primaryAssignment = emp?.assignments?.find((a: any) => a.assignment_type === 'primary');
-                if (primaryAssignment) {
-                    await removeAssignment(primaryAssignment.id);
-                }
-            }
-
-            const addChanges = pendingChanges.filter(c => c.type === 'add_secondary') as Array<{ type: 'add_secondary'; employee_id: string; policy_id: string; compensation_bucket: string }>;
-            for (const change of addChanges) {
-                await batchAssignPolicies([{ employee_id: change.employee_id, policy_id: change.policy_id, assignment_type: 'secondary', compensation_bucket: change.compensation_bucket } as any]);
-            }
-
-            const removeChanges = pendingChanges.filter(c => c.type === 'remove_secondary') as Array<{ type: 'remove_secondary'; assignment_id: string; employee_id: string }>;
-            for (const change of removeChanges) {
-                await removeAssignment(change.assignment_id);
-            }
-
-            setPendingChanges([]);
+            refreshOutboxIndicators();
+            setPendingChanges(current => removeSavedKpiChanges(current, submittedChanges));
             await fetchEmployeeAssignments();
+
+            if (outcome.mode === 'reconciled_already_applied') {
+                toast.success('Thay đổi KPI từ phiên trước đã được lưu — đã đồng bộ lại danh sách');
+            } else if (outcome.mode !== 'noop') {
+                const parts: string[] = [];
+                if (outcome.created > 0) parts.push(`đã gán ${outcome.created} KPI`);
+                if (outcome.removed > 0) parts.push(`đã gỡ ${outcome.removed} KPI`);
+                toast.success(parts.length > 0 ? parts.join(', ') : 'Đã lưu thay đổi KPI');
+            }
+        } catch (err: any) {
+            if (err instanceof AbandonedKpiOperationAdoptedError) {
+                setPendingChanges(current => mergePendingChangesPreservingIntent(err.operation.pendingChanges, current));
+            }
+            refreshOutboxIndicators();
+            toast.error(err?.response?.data?.message || err?.message || 'Lỗi khi lưu thay đổi chính sách KPI');
         } finally {
+            savingRef.current = false;
             setSaving(false);
         }
     };
@@ -160,7 +281,7 @@ export function KPIAssignmentsTab() {
                 .map(c => c.assignment_id),
         );
         const existing = (emp.assignments ?? []).filter(a => a.assignment_type === 'secondary' && !removed.has(a.id));
-        const pending = (pendingChanges.filter(c => c.type === 'add_secondary' && c.employee_id === emp.id) as Array<{ type: 'add_secondary'; employee_id: string; policy_id: string; compensation_bucket: string }>).map(c => {
+        const pending = (pendingChanges.filter(c => c.type === 'add_secondary' && c.employee_id === emp.id) as Array<{ type: 'add_secondary'; employee_id: string; policy_id: string }>).map(c => {
             const policy = availablePolicies.find((p: any) => p.id === c.policy_id);
             return {
                 id: `pending-${c.policy_id}`,
@@ -191,14 +312,40 @@ export function KPIAssignmentsTab() {
                             </CardDescription>
                         </div>
                         <Button
-                            disabled={pendingChanges.length === 0 || saving}
+                            disabled={Boolean(storageError) || !accountScope || (pendingChanges.length === 0 && !hasUnresolvedOutbox) || saving || initializing}
                             onClick={handleSave}
                             className="w-full md:w-auto"
                         >
                             {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
-                            {pendingChanges.length > 0 ? `Lưu (${pendingChanges.length}) thay đổi` : 'Lưu thay đổi'}
+                            {pendingChanges.length > 0
+                                ? `Lưu (${pendingChanges.length}) thay đổi`
+                                : hasUnresolvedOutbox
+                                  ? 'Đối soát & đồng bộ lại'
+                                  : 'Lưu thay đổi'}
                         </Button>
                     </div>
+                    {storageError && (
+                        <div className="mt-3 flex items-center gap-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900">
+                            <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
+                            <span>{storageError}</span>
+                        </div>
+                    )}
+                    {!storageError && foreignTabPendingCount > 0 && (
+                        <div className="mt-3 flex items-center gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                            <span>
+                                Có {foreignTabPendingCount} thao tác lưu KPI chưa hoàn tất ở tab khác của tài khoản này. Vui lòng hoàn tất ở tab kia hoặc tải lại để tránh xung đột.
+                            </span>
+                        </div>
+                    )}
+                    {!storageError && hasUnresolvedOutbox && (
+                        <div className="mt-3 flex items-center gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                            <span>
+                                Phiên lưu trước bị gián đoạn (chưa nhận được phản hồi). Nhấn Lưu để tự động đối soát/đóng băng thao tác cũ trên máy chủ và áp dụng đúng phần thay đổi còn lại mà không lưu trùng.
+                            </span>
+                        </div>
+                    )}
                 </CardHeader>
                 <CardContent>
                     <div className="flex flex-col md:flex-row gap-4 mb-6">
@@ -278,6 +425,7 @@ export function KPIAssignmentsTab() {
                                                 </td>
                                                 <td className="p-3">
                                                     <Select
+                                                        disabled={saving || initializing}
                                                         value={currentPrimaryId}
                                                         onValueChange={(val) => handlePrimaryChange(emp.id, val)}
                                                     >
@@ -310,7 +458,9 @@ export function KPIAssignmentsTab() {
                                                                 {sa.policy?.name ?? sa.policy_id}
                                                                 <button
                                                                     type="button"
+                                                                    disabled={saving || initializing}
                                                                     onClick={() => {
+                                                                        if (savingRef.current || initializing) return;
                                                                         if (sa.id.startsWith('pending-')) {
                                                                             setPendingChanges(prev =>
                                                                                 prev.filter(c => !(c.type === 'add_secondary' && c.employee_id === emp.id && c.policy_id === sa.policy_id)),
@@ -331,6 +481,7 @@ export function KPIAssignmentsTab() {
                                                     {addingSecondaryFor === emp.id ? (
                                                         <div className="flex flex-wrap items-center gap-2 w-full justify-start">
                                                             <Select
+                                                                disabled={saving || initializing}
                                                                 value={selectedSecondaryPolicy}
                                                                 onValueChange={setSelectedSecondaryPolicy}
                                                             >
@@ -355,13 +506,14 @@ export function KPIAssignmentsTab() {
                                                                 size="sm"
                                                                 className="h-8 text-xs"
                                                                 onClick={() => handleAddSecondary(emp.id)}
-                                                                disabled={!selectedSecondaryPolicy || selectedSecondaryPolicy === '__empty__'}
+                                                                disabled={saving || initializing || !selectedSecondaryPolicy || selectedSecondaryPolicy === '__empty__'}
                                                             >
                                                                 Thêm
                                                             </Button>
                                                             <Button
                                                                 size="sm"
                                                                 variant="ghost"
+                                                                disabled={saving || initializing}
                                                                 className="h-8 text-xs"
                                                                 onClick={() => {
                                                                     setAddingSecondaryFor(null);
@@ -374,6 +526,7 @@ export function KPIAssignmentsTab() {
                                                     ) : (
                                                         <button
                                                             type="button"
+                                                            disabled={saving || initializing}
                                                             onClick={() => {
                                                                 setAddingSecondaryFor(emp.id);
                                                                 setSelectedSecondaryPolicy('');

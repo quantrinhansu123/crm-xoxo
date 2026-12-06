@@ -170,13 +170,21 @@ app.listen(port, host, () => {
     // Start SLA Manager + CUTI outbox publisher
     if (config.backgroundJobsEnabled) {
         console.log(`⏱️ Starting SLA Manager cron job`);
-        setInterval(checkAllSLA, 60000); // Check every minute
+        setInterval(() => {
+            // Không để lỗi DB/mạng (vd. Supabase không truy cập được) làm sập cả server
+            checkAllSLA().catch((err) => console.error('[SLA] check error:', err?.message || err));
+        }, 60000); // Check every minute
         setInterval(() => {
             publishPendingOutbox(40).catch((err) => console.error('[CUTI] outbox tick:', err));
         }, 15000);
     } else {
         console.log('⏸️ Background jobs disabled for local preview');
     }
+});
+
+// Lỗi bất ngờ ở job nền chỉ ghi log, không tắt server
+process.on('unhandledRejection', (reason: any) => {
+    console.error('[unhandledRejection]', reason?.message || reason);
 });
 
 export default app;

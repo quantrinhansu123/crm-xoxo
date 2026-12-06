@@ -111,6 +111,36 @@ function toServiceLine(item: OrderItem, productName?: string): PrintServiceLine 
     };
 }
 
+function extractSurchargeLines(
+    surcharges: any[] | undefined,
+    fallbackAmount: number,
+    baseAmount: number
+): PrintServiceLine[] {
+    const lines: PrintServiceLine[] = [];
+    if (Array.isArray(surcharges) && surcharges.length > 0) {
+        for (const sur of surcharges) {
+            const isPercent = Boolean(sur?.isPercent ?? sur?.is_percent);
+            const rawVal = Number(sur?.value) || 0;
+            const amount = isPercent ? Math.round((baseAmount * rawVal) / 100) : rawVal;
+            if (amount <= 0) continue;
+            const label = sur?.label || sur?.type || 'Phụ phí';
+            lines.push({
+                name: `+ ${label}${isPercent ? ` (${rawVal}%)` : ''}`,
+                amount,
+                noteLines: [],
+            });
+        }
+    }
+    if (lines.length === 0 && fallbackAmount > 0) {
+        lines.push({
+            name: '+ Phụ phí',
+            amount: fallbackAmount,
+            noteLines: [],
+        });
+    }
+    return lines;
+}
+
 export function collectPrintLineItems(order: Order): PrintProductGroup[] {
     const items = order.items || [];
     const groups: PrintProductGroup[] = [];
@@ -135,9 +165,23 @@ export function collectPrintLineItems(order: Order): PrintProductGroup[] {
                     if (amount > 0 || next.item_type === 'package') {
                         services.push(toServiceLine(next, item.item_name));
                     }
+                    const nextSurcharges = extractSurchargeLines(
+                        (next as any).surcharges,
+                        Number((next as any).surcharge_amount) || 0,
+                        amount
+                    );
+                    services.push(...nextSurcharges);
                 }
                 cursor += 1;
             }
+
+            const baseServicesTotal = services.reduce((sum, service) => sum + service.amount, 0);
+            const productSurcharges = extractSurchargeLines(
+                (item as any).surcharges,
+                Number((item as any).surcharge_amount) || 0,
+                baseServicesTotal
+            );
+            services.push(...productSurcharges);
 
             const servicesTotal = services.reduce((sum, service) => sum + service.amount, 0);
             groups.push({
@@ -154,11 +198,17 @@ export function collectPrintLineItems(order: Order): PrintProductGroup[] {
         const amount = getItemAmount(item);
         if (amount > 0 || item.item_type === 'package') {
             const line = toServiceLine(item);
+            const itemSurcharges = extractSurchargeLines(
+                (item as any).surcharges,
+                Number((item as any).surcharge_amount) || 0,
+                amount
+            );
+            const allLines = [line, ...itemSurcharges];
             groups.push({
                 name: item.item_name,
                 dueAt: item.due_at,
-                servicesTotal: line.amount,
-                services: [line],
+                servicesTotal: allLines.reduce((sum, s) => sum + s.amount, 0),
+                services: allLines,
             });
         }
 
@@ -242,10 +292,19 @@ function buildTotalsTableHtml(
     discount: number,
     total: number,
     paidAmount = 0,
-    remainingPay = 0
+    remainingPay = 0,
+    orderSurchargeLines: PrintServiceLine[] = []
 ): string {
     const paid = Math.max(0, Math.min(paidAmount, total));
     const remaining = remainingPay > 0 ? remainingPay : Math.max(0, total - paid);
+    const surchargeRowsHtml = orderSurchargeLines
+        .map(
+            (line) => `<tr>
+                <td colspan="2" class="total-label">${escapeHtml(line.name)}:</td>
+                <td class="col-total">+${formatThermalMoney(line.amount)}</td>
+            </tr>`
+        )
+        .join('');
 
     return `
     <table class="totals-table">
@@ -259,6 +318,7 @@ function buildTotalsTableHtml(
                 <td colspan="2" class="total-label">Tổng tiền hàng:</td>
                 <td class="col-total">${formatThermalMoney(subtotal)}</td>
             </tr>
+            ${surchargeRowsHtml}
             ${
                 discount > 0
                     ? `<tr>
@@ -422,7 +482,12 @@ function buildInvoiceBody(order: Order, cfg: PaymentConfig): string {
     const totalAmount = Number(order.total_amount) || 0;
     const paidAmount = getOrderPaidAmount(order);
     const payQrAmount = getOrderPayAmount(order);
-    const totalsHtml = buildTotalsTableHtml(subtotal, discount, totalAmount, paidAmount, payQrAmount);
+    const orderSurchargeLines = extractSurchargeLines(
+        (order as any).surcharges,
+        Number((order as any).surcharges_amount) || 0,
+        subtotal
+    );
+    const totalsHtml = buildTotalsTableHtml(subtotal, discount, totalAmount, paidAmount, payQrAmount, orderSurchargeLines);
 
     const notesBlock = order.notes?.trim()
         ? `<div class="notes-block"><span class="label">Ghi chú</span><br/>${escapeHtml(order.notes)}</div>`

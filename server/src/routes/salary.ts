@@ -1,4 +1,22 @@
 import { Router } from 'express';
+import { applyOrderDiscount, getOrderDiscountMultiplier } from '../utils/orderDiscountHelper.js';
+import {
+    calculateEmployeeCommissionsForPeriod,
+    fetchAllPages,
+    fetchLinkedOrdersEligibilityMap,
+    fetchStoredCommissionsForPeriod,
+    fetchValidOrdersForCommission,
+    isMissingRelationError,
+    shouldIncludeStoredCommissionRow,
+} from '../utils/commissionCalculator.js';
+import {
+    buildEmployeeAdvanceSnapshot,
+    commitSingleSalaryRecordWithAdvances,
+    isFinalizedSalaryRecordStatus,
+    NON_FINALIZED_SALARY_RECORD_STATUS_OR_FILTER,
+    sumManualAdjustmentDetails,
+    withPayrollAdvanceSyncLock,
+} from '../utils/payrollBatchCommit.js';
 import { supabaseAdmin } from '../config/supabase.js';
 import { ApiError } from '../middleware/errorHandler.js';
 import { authenticate, AuthenticatedRequest, requireAccountant, requireManager } from '../middleware/auth.js';
@@ -130,21 +148,65 @@ router.get('/user/:userId/commissions', authenticate, async (req: AuthenticatedR
 
         const details: any[] = [];
 
-        // 1. Commissions table
+        // Step 1: Fetch all valid orders for this timeframe first (loại trừ đơn hủy kể cả khi đã thanh toán)
+        let validOrders: any[] = [];
         try {
-            const { data: commissions } = await supabaseAdmin
-                .from('commissions')
-                .select('amount, commission_type, created_at, order_id, notes')
-                .eq('user_id', userId)
-                .in('status', ['pending', 'approved'])
+            const { data } = await supabaseAdmin
+                .from('orders')
+                .select('id, order_code, created_at, status, payment_status, subtotal, discount, discount_type, discount_value, total_amount, customer:customers(name)')
+                .or('payment_status.eq.paid,status.in.(done,completed,delivered,after_sale)')
+                .neq('status', 'cancelled')
                 .gte('created_at', startDate)
                 .lte('created_at', endDate + 'T23:59:59');
+            if (data) validOrders = data.filter((o: any) => String(o.status || '').toLowerCase() !== 'cancelled');
+        } catch (e) {
+            console.error('Error fetching valid orders', e);
+        }
 
-            if (commissions) {
+        const validOrderIds = validOrders.map(o => o.id);
+        const validOrderIdSet = new Set<string>(validOrderIds);
+
+        // Fetch user's default technician commission rate fallback (aligned with orderHelper.recordCommissions)
+        let defaultTechCommissionRate = 0;
+        try {
+            const { data: userRow } = await supabaseAdmin
+                .from('users')
+                .select('commission')
+                .eq('id', userId)
+                .maybeSingle();
+            defaultTechCommissionRate = Number((userRow as any)?.commission) || 0;
+        } catch (e) { }
+
+        // 1. Commissions table (giữ referral, hoa hồng thủ công kể cả có source/notes, và đơn kỳ trước hợp lệ; bỏ qua auto-recorded trùng với validOrderIds)
+        try {
+            const commissions = await fetchStoredCommissionsForPeriod(supabaseAdmin, {
+                userId,
+                startDate,
+                endDate,
+                includeCreatedAt: true,
+            });
+
+            if (commissions.length > 0) {
+                const extraOrderIds = commissions
+                    .map((c: any) => (typeof c.order_id === 'string' ? c.order_id.trim() : ''))
+                    .filter((oid: string) => Boolean(oid) && !validOrderIdSet.has(oid));
+                const extraOrdersById = await fetchLinkedOrdersEligibilityMap(supabaseAdmin, extraOrderIds);
+
                 for (const c of commissions) {
+                    if (
+                        !shouldIncludeStoredCommissionRow(c, {
+                            validOrderIdSet,
+                            validOrdersById: new Map(validOrders.map((o: any) => [o.id, o])),
+                            recalculatedOrderIds: validOrderIdSet,
+                            extraOrdersById,
+                            onlyFullyPaid: false,
+                        })
+                    ) {
+                        continue;
+                    }
                     details.push({
                         invoice: c.order_id || c.notes || 'Khác',
-                        time: new Date(c.created_at).toLocaleDateString('vi-VN'),
+                        time: c.created_at ? new Date(c.created_at).toLocaleDateString('vi-VN') : '--',
                         customer_name: '--',
                         type: c.commission_type === 'referral' ? 'Hoa hồng giới thiệu' : 'Hoa hồng dịch vụ',
                         product_name: '--',
@@ -157,23 +219,9 @@ router.get('/user/:userId/commissions', authenticate, async (req: AuthenticatedR
             }
         } catch (e) { }
 
-        // Step 1: Fetch all valid orders for this timeframe
-        let validOrders: any[] = [];
-        try {
-            const { data } = await supabaseAdmin
-                .from('orders')
-                .select('id, order_code, created_at, customer:customers(name)')
-                .or('payment_status.eq.paid,status.in.(done,completed,delivered,after_sale)')
-                .gte('created_at', startDate)
-                .lte('created_at', endDate + 'T23:59:59');
-            if (data) validOrders = data;
-        } catch (e) {
-            console.error('Error fetching valid orders', e);
-        }
-
-        const validOrderIds = validOrders.map(o => o.id);
+        const orderById = new Map<string, any>(validOrders.map(o => [o.id, o]));
         const getOrderMeta = (orderId: string) => {
-            const o = validOrders.find(x => x.id === orderId);
+            const o = orderById.get(orderId);
             const cName = o?.customer && !Array.isArray(o.customer) ? o.customer.name : '--';
             return {
                 invoice: o?.order_code || orderId,
@@ -183,63 +231,9 @@ router.get('/user/:userId/commissions', authenticate, async (req: AuthenticatedR
         };
 
         if (validOrderIds.length > 0) {
-            // 2. Legacy: sales from order_items
-            try {
-                const { data: salesOrders } = await supabaseAdmin
-                    .from('orders')
-                    .select('id')
-                    .eq('sales_id', userId)
-                    .in('id', validOrderIds);
-                if (salesOrders && salesOrders.length > 0) {
-                    const { data: items } = await supabaseAdmin
-                        .from('order_items')
-                        .select('*')
-                        .in('order_id', salesOrders.map(o => o.id));
-                    if (items) {
-                        for (const item of items) {
-                            if (item.commission_sale_amount > 0) {
-                                const meta = getOrderMeta(item.order_id);
-                                details.push({
-                                    ...meta,
-                                    type: item.item_type === 'product' ? 'Bán hàng hóa' : 'Bán dịch vụ',
-                                    product_name: item.item_name || item.product_name || item.service_name || '--',
-                                    quantity: item.quantity || item.qty || 1,
-                                    revenue: (item.unit_price || item.price || 0) * (item.quantity || 1),
-                                    rate: `${item.commission_sale_rate || item.commission_sale || 0}%`,
-                                    commission_amount: item.commission_sale_amount
-                                });
-                            }
-                        }
-                    }
-                }
-            } catch (e) { }
+            const v2CoveredOrderItemIds = new Set<string>();
 
-            // 3. Legacy: tech from order_items
-            try {
-                const { data: items } = await supabaseAdmin
-                    .from('order_items')
-                    .select('*')
-                    .eq('technician_id', userId)
-                    .in('order_id', validOrderIds);
-                if (items) {
-                    for (const item of items) {
-                        if (item.commission_tech_amount > 0) {
-                            const meta = getOrderMeta(item.order_id);
-                            details.push({
-                                ...meta,
-                                type: 'Thực hiện dịch vụ',
-                                product_name: item.item_name || item.product_name || item.service_name || '--',
-                                quantity: item.quantity || item.qty || 1,
-                                revenue: (item.unit_price || item.price || 0) * (item.quantity || 1),
-                                rate: `${item.commission_tech_rate || item.commission_tech || 0}%`,
-                                commission_amount: item.commission_tech_amount
-                            });
-                        }
-                    }
-                }
-            } catch (e) { }
-
-            // 4. V2: sales from order_item_sales
+            // 4. V2: sales from order_item_sales (fetch trước để không cộng trùng với legacy order_items.commission_sale_amount)
             try {
                 const { data: saleItems } = await supabaseAdmin
                     .from('order_item_sales')
@@ -249,8 +243,10 @@ router.get('/user/:userId/commissions', authenticate, async (req: AuthenticatedR
                     for (const row of saleItems) {
                         const item = (row as any).item;
                         if (item && validOrderIds.includes(item.order_id)) {
+                            if (item.id) v2CoveredOrderItemIds.add(item.id);
+                            const ord = orderById.get(item.order_id);
                             const meta = getOrderMeta(item.order_id);
-                            const rev = item.total_price || 0;
+                            const rev = applyOrderDiscount(item.total_price || 0, ord);
                             const rate = row.commission || 0;
                             const amt = Math.floor((rev * rate) / 100);
                             if (amt > 0) {
@@ -269,6 +265,73 @@ router.get('/user/:userId/commissions', authenticate, async (req: AuthenticatedR
                 }
             } catch (e) { }
 
+            // 2. Legacy: sales from order_items (bỏ qua item đã có trong order_item_sales)
+            try {
+                const { data: salesOrders } = await supabaseAdmin
+                    .from('orders')
+                    .select('id')
+                    .eq('sales_id', userId)
+                    .in('id', validOrderIds);
+                if (salesOrders && salesOrders.length > 0) {
+                    const { data: items } = await supabaseAdmin
+                        .from('order_items')
+                        .select('*')
+                        .in('order_id', salesOrders.map(o => o.id));
+                    if (items) {
+                        for (const item of items) {
+                            if (item.id && v2CoveredOrderItemIds.has(item.id)) continue;
+                            if (item.commission_sale_amount > 0) {
+                                const ord = orderById.get(item.order_id);
+                                const mult = getOrderDiscountMultiplier(ord);
+                                const meta = getOrderMeta(item.order_id);
+                                const rawRev = (item.unit_price || item.price || 0) * (item.quantity || 1);
+                                const discountedRev = applyOrderDiscount(rawRev, ord);
+                                const discountedComm = Math.floor((Number(item.commission_sale_amount) || 0) * mult);
+                                details.push({
+                                    ...meta,
+                                    type: item.item_type === 'product' ? 'Bán hàng hóa' : 'Bán dịch vụ',
+                                    product_name: item.item_name || item.product_name || item.service_name || '--',
+                                    quantity: item.quantity || item.qty || 1,
+                                    revenue: discountedRev,
+                                    rate: `${item.commission_sale_rate || item.commission_sale || 0}%`,
+                                    commission_amount: discountedComm
+                                });
+                            }
+                        }
+                    }
+                }
+            } catch (e) { }
+
+            // 3. Legacy: tech from order_items
+            try {
+                const { data: items } = await supabaseAdmin
+                    .from('order_items')
+                    .select('*')
+                    .eq('technician_id', userId)
+                    .in('order_id', validOrderIds);
+                if (items) {
+                    for (const item of items) {
+                        if (item.commission_tech_amount > 0) {
+                            const ord = orderById.get(item.order_id);
+                            const mult = getOrderDiscountMultiplier(ord);
+                            const meta = getOrderMeta(item.order_id);
+                            const rawRev = (item.unit_price || item.price || 0) * (item.quantity || 1);
+                            const discountedRev = applyOrderDiscount(rawRev, ord);
+                            const discountedComm = Math.floor((Number(item.commission_tech_amount) || 0) * mult);
+                            details.push({
+                                ...meta,
+                                type: 'Thực hiện dịch vụ',
+                                product_name: item.item_name || item.product_name || item.service_name || '--',
+                                quantity: item.quantity || item.qty || 1,
+                                revenue: discountedRev,
+                                rate: `${item.commission_tech_rate || item.commission_tech || 0}%`,
+                                commission_amount: discountedComm
+                            });
+                        }
+                    }
+                }
+            } catch (e) { }
+
             // 5. V2: sales from order_product_service_sales
             try {
                 const { data: saleServices } = await supabaseAdmin
@@ -280,8 +343,9 @@ router.get('/user/:userId/commissions', authenticate, async (req: AuthenticatedR
                         const svc = (row as any).service;
                         const orderId = svc?.order_product?.order_id;
                         if (orderId && validOrderIds.includes(orderId)) {
+                            const ord = orderById.get(orderId);
                             const meta = getOrderMeta(orderId);
-                            const rev = svc.unit_price || 0;
+                            const rev = applyOrderDiscount(svc.unit_price || 0, ord);
                             const rate = row.commission || 0;
                             const amt = Math.floor((rev * rate) / 100);
                             if (amt > 0) {
@@ -311,9 +375,11 @@ router.get('/user/:userId/commissions', authenticate, async (req: AuthenticatedR
                         const svc = (row as any).service;
                         const orderId = svc?.order_product?.order_id;
                         if (orderId && validOrderIds.includes(orderId)) {
+                            const ord = orderById.get(orderId);
                             const meta = getOrderMeta(orderId);
-                            const rev = svc.unit_price || 0;
-                            const rate = row.commission || 0;
+                            const rev = applyOrderDiscount(svc.unit_price || 0, ord);
+                            const rawRate = Number(row.commission) || 0;
+                            const rate = rawRate > 0 ? rawRate : defaultTechCommissionRate;
                             const amt = Math.floor((rev * rate) / 100);
                             if (amt > 0) {
                                 details.push({
@@ -478,6 +544,28 @@ router.post('/calculate', authenticate, requireAccountant, async (req: Authentic
             throw new ApiError('Không tìm thấy nhân viên', 404);
         }
 
+        // Snapshot existing salary_record identity, version & manual details FIRST (before timesheets/commissions/KPI/advances)
+        // so any concurrent KPI push, manual edit, or deletion during calculation is detected at commit time!
+        const { data: existing, error: existingErr } = await supabaseAdmin
+            .from('salary_records')
+            .select('id, status, updated_at, payroll_batch_id, bonus_details, deduction_details')
+            .eq('user_id', user_id)
+            .eq('month', month)
+            .eq('year', year)
+            .maybeSingle();
+        if (existingErr) {
+            if (isMissingRelationError(existingErr)) {
+                throw new ApiError('Bảng salary_records chưa được tạo. Vui lòng chạy migration.', 500);
+            }
+            throw new ApiError('Lỗi kiểm tra phiếu lương hiện có: ' + existingErr.message, 500);
+        }
+        if (existing && isFinalizedSalaryRecordStatus(existing.status)) {
+            throw new ApiError(
+                `Phiếu lương của nhân viên "${user.name || user_id}" đã ở trạng thái "${existing.status}" (đã chốt/duyệt/thanh toán), không thể ghi đè hoặc đặt lại về nháp.`,
+                409
+            );
+        }
+
         let salaryConfig: any = null;
         try {
             const { data } = await supabaseAdmin.from('salary_configs').select('*').eq('user_id', user_id).single();
@@ -552,122 +640,26 @@ router.post('/calculate', authenticate, requireAccountant, async (req: Authentic
             overtimeHours = 0;
         }
 
-        // ── 3. Tính HOA HỒNG từ orders ──────────────────────────
+        // ── 3. Tính HOA HỒNG từ orders (dùng helper chuẩn chống trùng commissions & V1/V2) ──
         let serviceCommission = 0;
         let productCommission = 0;
         let referralCommission = 0;
 
-        try {
-            // Commission from commissions table
-            const { data: commissions } = await supabaseAdmin
-                .from('commissions')
-                .select('amount, commission_type')
-                .eq('user_id', user_id)
-                .in('status', ['pending', 'approved'])
-                .gte('created_at', startDate)
-                .lte('created_at', endDate + 'T23:59:59');
-
-            if (commissions) {
-                for (const c of commissions) {
-                    const amt = c.amount || 0;
-                    if (c.commission_type === 'referral') {
-                        referralCommission += amt;
-                    } else {
-                        serviceCommission += amt;
-                    }
-                }
-            }
-        } catch (e) {
-            console.log('[Salary] Commissions table may not exist');
-        }
-
-        try {
-            // Fetch all valid orders to filter by order status consistently
-            const { data: validOrders } = await supabaseAdmin
-                .from('orders')
-                .select('id, sales_id')
-                .or('payment_status.eq.paid,status.in.(done,completed,delivered,after_sale)')
-                .gte('created_at', startDate)
-                .lte('created_at', endDate + 'T23:59:59');
-
-            const validOrderIds = validOrders ? validOrders.map(o => o.id) : [];
-            const saleOrderIds = validOrders ? validOrders.filter(o => o.sales_id === user_id).map(o => o.id) : [];
-
-            if (validOrderIds.length > 0) {
-                // 1. V1 Sales
-                if (saleOrderIds.length > 0) {
-                    const { data: v1Sales } = await supabaseAdmin
-                        .from('order_items')
-                        .select('commission_sale_amount, item_type')
-                        .in('order_id', saleOrderIds);
-                    if (v1Sales) {
-                        for (const it of v1Sales) {
-                            if (it.item_type === 'product') productCommission += (it.commission_sale_amount || 0);
-                            else serviceCommission += (it.commission_sale_amount || 0);
-                        }
-                    }
-                }
-
-                // 2. V1 Tech
-                const { data: v1Tech } = await supabaseAdmin
-                    .from('order_items')
-                    .select('commission_tech_amount')
-                    .eq('technician_id', user_id)
-                    .in('order_id', validOrderIds);
-                if (v1Tech) {
-                    serviceCommission += v1Tech.reduce((sum, item) => sum + (item.commission_tech_amount || 0), 0);
-                }
-
-                // 3. V2 Sales - order_item_sales
-                const { data: v2SalesItem } = await supabaseAdmin
-                    .from('order_item_sales')
-                    .select('commission, item:order_item_id(order_id, total_price)')
-                    .eq('sale_id', user_id);
-                if (v2SalesItem) {
-                    for (const row of v2SalesItem) {
-                        const item = (row as any).item;
-                        if (item && validOrderIds.includes(item.order_id)) {
-                            const amt = Math.floor(((item.total_price || 0) * (row.commission || 0)) / 100);
-                            productCommission += amt;
-                        }
-                    }
-                }
-
-                // 4. V2 Sales - order_product_service_sales
-                const { data: v2SalesSvc } = await supabaseAdmin
-                    .from('order_product_service_sales')
-                    .select('commission, service:order_product_service_id(unit_price, order_product:order_product_id(order_id))')
-                    .eq('sale_id', user_id);
-                if (v2SalesSvc) {
-                    for (const row of v2SalesSvc) {
-                        const svc = (row as any).service;
-                        const oId = svc?.order_product?.order_id;
-                        if (oId && validOrderIds.includes(oId)) {
-                            const amt = Math.floor(((svc.unit_price || 0) * (row.commission || 0)) / 100);
-                            serviceCommission += amt;
-                        }
-                    }
-                }
-
-                // 5. V2 Tech - order_product_service_technicians
-                const { data: v2TechSvc } = await supabaseAdmin
-                    .from('order_product_service_technicians')
-                    .select('commission, service:order_product_service_id(unit_price, order_product:order_product_id(order_id))')
-                    .eq('technician_id', user_id);
-                if (v2TechSvc) {
-                    for (const row of v2TechSvc) {
-                        const svc = (row as any).service;
-                        const oId = svc?.order_product?.order_id;
-                        if (oId && validOrderIds.includes(oId)) {
-                            const amt = Math.floor(((svc.unit_price || 0) * (row.commission || 0)) / 100);
-                            serviceCommission += amt;
-                        }
-                    }
-                }
-            }
-        } catch (e) {
-            console.log('[Salary] Error calculating commission from order_items:', e);
-        }
+        const validOrders = await fetchValidOrdersForCommission(supabaseAdmin, {
+            startDate,
+            endDate,
+            validOrderFilter: 'payment_status.eq.paid,status.in.(done,completed,delivered,after_sale)',
+            onlyFullyPaid: false,
+        });
+        const commissionBreakdown = await calculateEmployeeCommissionsForPeriod(supabaseAdmin, {
+            userId: user_id,
+            startDate,
+            endDate,
+            validOrders,
+        });
+        serviceCommission = commissionBreakdown.serviceCommission;
+        productCommission = commissionBreakdown.productCommission;
+        referralCommission = commissionBreakdown.referralCommission;
 
         let totalCommission = serviceCommission + productCommission + referralCommission;
         if (salaryConfig && salaryConfig.commission_enabled === false) {
@@ -713,46 +705,27 @@ router.post('/calculate', authenticate, requireAccountant, async (req: Authentic
             console.log('[Salary] violations_rewards table may not exist');
         }
 
-        // ── 6. Tính ỨNG LƯƠNG từ salary_advances ─────────────────
-        let totalAdvances = 0;
-        try {
-            const { data: advances } = await supabaseAdmin
-                .from('salary_advances')
-                .select('amount')
-                .eq('user_id', user_id)
-                .eq('month', month)
-                .eq('year', year)
-                .eq('status', 'approved');
+        // ── 6. Tính ỨNG LƯƠNG từ salary_advances (paginated; đọc cả approved & deducted để chạy lại không mất khấu trừ) ──
+        const advances = await fetchAllPages<{ id: string; amount: number | string | null; status: string | null }>(
+            async (from, to) => {
+                const res = await supabaseAdmin
+                    .from('salary_advances')
+                    .select('id, amount, status')
+                    .eq('user_id', user_id)
+                    .eq('month', month)
+                    .eq('year', year)
+                    .in('status', ['approved', 'deducted'])
+                    .order('id', { ascending: true })
+                    .range(from, to);
+                return { data: res.data, error: res.error };
+            },
+            { errorPrefix: 'Lỗi đọc ứng lương nhân viên', tolerateMissingTable: true }
+        );
+        const advanceSnapshot = buildEmployeeAdvanceSnapshot(advances);
+        const totalAdvances = advanceSnapshot.expectedTotal;
 
-            if (advances) {
-                totalAdvances = advances.reduce((sum, a) => sum + Number(a.amount), 0);
-            }
-        } catch (e) {
-            console.log('[Salary] salary_advances table may not exist');
-        }
-
-        // ── 7. Tổng hợp: GROSS SALARY ───────────────────────────
-        let existing: any = null;
-        try {
-            const { data } = await supabaseAdmin
-                .from('salary_records')
-                .select('id, bonus_details, deduction_details')
-                .eq('user_id', user_id)
-                .eq('month', month)
-                .eq('year', year)
-                .single();
-            existing = data;
-        } catch (e) {
-            // Table may not exist or no record found
-        }
-
-        let manualBonus = 0;
-        if (existing?.bonus_details) {
-            const det = existing.bonus_details;
-            const dSum = (det.byDay || []).reduce((s: number, b: any) => s + (b.amount || 0) * (b.count || 1), 0);
-            const oSum = (det.other || []).reduce((s: number, b: any) => s + (b.amount || 0) * (b.count || 1), 0);
-            manualBonus = dSum + oSum;
-        }
+        // ── 7. Tổng hợp: GROSS SALARY (sử dụng snapshot phiếu lương đã đọc trước khi đọc KPI/hoa hồng) ──
+        const manualBonus = sumManualAdjustmentDetails(existing?.bonus_details);
 
         let totalAllowances = 0;
         if (salaryConfig?.allowance_enabled) {
@@ -794,13 +767,7 @@ router.post('/calculate', authenticate, requireAccountant, async (req: Authentic
         const personalTax = 0;
 
         // ── 7.5. Tính KHẤU TRỪ THỦ CÔNG ──────────────────────────
-        let manualDeduction = 0;
-        if (existing?.deduction_details) {
-            const det = existing.deduction_details;
-            const dSum = (det.byDay || []).reduce((s: number, d: any) => s + (d.amount || 0) * (d.count || 1), 0);
-            const oSum = (det.other || []).reduce((s: number, d: any) => s + (d.amount || 0) * (d.count || 1), 0);
-            manualDeduction = dSum + oSum;
-        }
+        const manualDeduction = sumManualAdjustmentDetails(existing?.deduction_details);
 
         const totalDeduction = socialInsurance + healthInsurance + personalTax + totalAdvances + totalViolations + manualDeduction + kpiPenalty;
 
@@ -857,55 +824,33 @@ router.post('/calculate', authenticate, requireAccountant, async (req: Authentic
             // Totals
             gross_salary: grossSalary,
             net_salary: netSalary,
-            status: 'draft',
+            status: existing?.status || 'draft',
         };
 
-        let salary;
-        try {
-            if (existing) {
-                const { data, error } = await supabaseAdmin
-                    .from('salary_records')
-                    .update({ ...salaryData, updated_at: new Date().toISOString() })
-                    .eq('id', existing.id)
-                    .select(`*, user:users!salary_records_user_id_fkey(id, name, email, avatar, role, department, employee_code)`)
-                    .single();
+        // ── 10 & 11. Commit salary_record + exact validated advances atomically (RPC or locked fallback) ──
+        const { salaryRecordId } = await commitSingleSalaryRecordWithAdvances(supabaseAdmin, {
+            userId: user_id,
+            month,
+            year,
+            actorId: req.user!.id,
+            existingRecordId: existing?.id || null,
+            existingRecordStatus: existing?.status || null,
+            existingRecordUpdatedAt: existing ? (existing.updated_at ?? null) : undefined,
+            expectedBonusDetails: existing ? (existing.bonus_details ?? null) : undefined,
+            expectedDeductionDetails: existing ? (existing.deduction_details ?? null) : undefined,
+            expectNewRecord: !existing,
+            salaryData,
+            advanceSnapshot,
+        });
 
-                if (error) throw new ApiError('Lỗi khi cập nhật lương: ' + error.message, 500);
-                salary = data;
-            } else {
-                const { data, error } = await supabaseAdmin
-                    .from('salary_records')
-                    .insert({ ...salaryData, created_by: req.user!.id })
-                    .select(`*, user:users!salary_records_user_id_fkey(id, name, email, avatar, role, department, employee_code)`)
-                    .single();
+        const { data: salary, error: fetchSalaryErr } = await supabaseAdmin
+            .from('salary_records')
+            .select(`*, user:users!salary_records_user_id_fkey(id, name, email, avatar, role, department, employee_code)`)
+            .eq('id', salaryRecordId)
+            .single();
 
-                if (error) throw new ApiError('Lỗi khi tạo bản ghi lương: ' + error.message, 500);
-                salary = data;
-            }
-        } catch (e: any) {
-            if (e.message?.includes('does not exist')) {
-                throw new ApiError('Bảng salary_records chưa được tạo. Vui lòng chạy migration.', 500);
-            }
-            throw e;
-        }
-
-        // ── 11. Mark advances as deducted ────────────────────────
-        if (totalAdvances > 0 && salary) {
-            try {
-                await supabaseAdmin
-                    .from('salary_advances')
-                    .update({
-                        status: 'deducted',
-                        deducted_at: new Date().toISOString(),
-                        salary_record_id: salary.id,
-                    })
-                    .eq('user_id', user_id)
-                    .eq('month', month)
-                    .eq('year', year)
-                    .eq('status', 'approved');
-            } catch (e) {
-                console.log('[Salary] Error marking advances as deducted:', e);
-            }
+        if (fetchSalaryErr || !salary) {
+            throw new ApiError('Lỗi đọc lại phiếu lương sau khi lưu: ' + (fetchSalaryErr?.message || 'not found'), 500);
         }
 
         res.json({
@@ -923,60 +868,70 @@ router.patch('/:id/update-base', authenticate, requireManager, async (req: Authe
         const { id } = req.params;
         const { base_salary, standard_work_days, actual_work_days, applied_salary } = req.body;
 
-        const { data: record, error: getErr } = await supabaseAdmin
-            .from('salary_records')
-            .select('*')
-            .eq('id', id)
-            .single();
+        const updated = await withPayrollAdvanceSyncLock(async () => {
+            const { data: record, error: getErr } = await supabaseAdmin
+                .from('salary_records')
+                .select('*')
+                .eq('id', id)
+                .single();
 
-        if (getErr || !record) throw new ApiError('Không tìm thấy phiếu lương', 404);
-        if (record.status === 'locked' || record.status === 'paid') {
-            throw new ApiError('Phiếu lương đã chốt hoặc thanh toán, không thể sửa', 400);
-        }
+            if (getErr || !record) throw new ApiError('Không tìm thấy phiếu lương', 404);
+            if (isFinalizedSalaryRecordStatus(record.status)) {
+                throw new ApiError('Phiếu lương đã chốt/duyệt/thanh toán, không thể sửa', 409);
+            }
 
-        // We use applied_salary as the new base_salary for calculation natively
-        const newBaseSalary = applied_salary !== undefined ? Number(applied_salary) : Number(base_salary || record.base_salary);
+            // We use applied_salary as the new base_salary for calculation natively
+            const newBaseSalary = applied_salary !== undefined ? Number(applied_salary) : Number(base_salary || record.base_salary);
 
-        let newTotalHours = record.total_hours;
-        if (actual_work_days !== undefined) {
-            newTotalHours = Number(actual_work_days) * 8;
-        }
+            let newTotalHours = record.total_hours;
+            if (actual_work_days !== undefined) {
+                newTotalHours = Number(actual_work_days) * 8;
+            }
 
-        const hourlyRate = Math.floor(newBaseSalary / (standard_work_days ? Number(standard_work_days) * 8 : 176));
-        const hourlyWage = Math.round(newTotalHours * hourlyRate);
+            const hourlyRate = Math.floor(newBaseSalary / (standard_work_days ? Number(standard_work_days) * 8 : 176));
+            const hourlyWage = Math.round(newTotalHours * hourlyRate);
 
-        const grossSalary = newBaseSalary + (record.overtime_pay || 0) + (record.commission || 0) + (record.bonus || 0);
+            const grossSalary = newBaseSalary + (record.overtime_pay || 0) + (record.commission || 0) + (record.bonus || 0);
 
-        const socialInsurance = Math.floor(newBaseSalary * 0.08);
-        const healthInsurance = Math.floor(newBaseSalary * 0.015);
-        const taxableIncome = grossSalary - 11000000;
-        const personalTax = taxableIncome > 0 ? Math.floor(taxableIncome * 0.05) : 0;
+            const socialInsurance = Math.floor(newBaseSalary * 0.08);
+            const healthInsurance = Math.floor(newBaseSalary * 0.015);
+            const taxableIncome = grossSalary - 11000000;
+            const personalTax = taxableIncome > 0 ? Math.floor(taxableIncome * 0.05) : 0;
 
-        const violations = (record.deduction || 0) - (record.social_insurance || 0) - (record.health_insurance || 0) - (record.personal_tax || 0) - (record.advances || 0);
+            const violations = (record.deduction || 0) - (record.social_insurance || 0) - (record.health_insurance || 0) - (record.personal_tax || 0) - (record.advances || 0);
 
-        const newDeduction = socialInsurance + healthInsurance + personalTax + (record.advances || 0) + violations;
-        const netSalary = grossSalary - newDeduction;
+            const newDeduction = socialInsurance + healthInsurance + personalTax + (record.advances || 0) + violations;
+            const netSalary = grossSalary - newDeduction;
 
-        const updateData: any = {
-            base_salary: newBaseSalary,
-            hourly_wage: hourlyWage,
-            total_hours: newTotalHours,
-            social_insurance: socialInsurance,
-            health_insurance: healthInsurance,
-            personal_tax: personalTax,
-            deduction: newDeduction,
-            gross_salary: grossSalary,
-            net_salary: netSalary,
-        };
+            const updateData: any = {
+                base_salary: newBaseSalary,
+                hourly_wage: hourlyWage,
+                total_hours: newTotalHours,
+                social_insurance: socialInsurance,
+                health_insurance: healthInsurance,
+                personal_tax: personalTax,
+                deduction: newDeduction,
+                gross_salary: grossSalary,
+                net_salary: netSalary,
+            };
 
-        const { data: updated, error: updateErr } = await supabaseAdmin
-            .from('salary_records')
-            .update({ ...updateData, updated_at: new Date().toISOString() })
-            .eq('id', id)
-            .select(`*, user:users!salary_records_user_id_fkey(id, name, email, avatar, role, department, employee_code)`)
-            .single();
+            let updQuery = supabaseAdmin
+                .from('salary_records')
+                .update({ ...updateData, updated_at: new Date().toISOString() })
+                .eq('id', id)
+                .or(NON_FINALIZED_SALARY_RECORD_STATUS_OR_FILTER);
+            if ('updated_at' in record) {
+                updQuery = record.updated_at === null ? updQuery.is('updated_at', null) : updQuery.eq('updated_at', record.updated_at);
+            }
+            const { data: updatedRows, error: updateErr } = await updQuery
+                .select(`*, user:users!salary_records_user_id_fkey(id, name, email, avatar, role, department, employee_code)`);
 
-        if (updateErr) throw new ApiError('Lỗi cập nhật lương: ' + updateErr.message, 500);
+            if (updateErr) throw new ApiError('Lỗi cập nhật lương: ' + updateErr.message, 500);
+            if (!updatedRows || updatedRows.length !== 1) {
+                throw new ApiError('Phiếu lương đã bị chốt/duyệt/thanh toán, chỉnh sửa đồng thời, hoặc không tồn tại', 409);
+            }
+            return updatedRows[0];
+        });
 
         res.json({ status: 'success', data: { salary: updated } });
     } catch (error) {
@@ -990,87 +945,75 @@ router.patch('/:id/update-bonus', authenticate, requireManager, async (req: Auth
         const { id } = req.params;
         const { bonus_details } = req.body;
 
-        const { data: record, error: getErr } = await supabaseAdmin
-            .from('salary_records')
-            .select('*')
-            .eq('id', id)
-            .single();
+        const updated = await withPayrollAdvanceSyncLock(async () => {
+            const { data: record, error: getErr } = await supabaseAdmin
+                .from('salary_records')
+                .select('*')
+                .eq('id', id)
+                .single();
 
-        if (getErr || !record) throw new ApiError('Không tìm thấy phiếu lương', 404);
-        if (record.status === 'locked' || record.status === 'paid') {
-            throw new ApiError('Phiếu lương đã chốt hoặc thanh toán, không thể sửa', 400);
-        }
+            if (getErr || !record) throw new ApiError('Không tìm thấy phiếu lương', 404);
+            if (isFinalizedSalaryRecordStatus(record.status)) {
+                throw new ApiError('Phiếu lương đã chốt/duyệt/thanh toán, không thể sửa', 409);
+            }
 
-        // Calculate manual bonus total
-        const byDaySum = (bonus_details.byDay || []).reduce((s: number, b: any) => s + (b.amount || 0) * (b.count || 1), 0);
-        const otherSum = (bonus_details.other || []).reduce((s: number, b: any) => s + (b.amount || 0) * (b.count || 1), 0);
-        const manualBonusTotal = byDaySum + otherSum;
+            const manualBonusTotal = sumManualAdjustmentDetails(bonus_details);
+            const month = record.month;
+            const year = record.year;
+            const user_id = record.user_id;
 
-        // Recalculate totals
-        // We need to re-fetch or calculate based on existing fields
-        // totalBonus = KPI Bonus + totalRewards (from violations_rewards) + manualBonusTotal
-        // But we don't know totalRewards here without re-querying or relying on old 'bonus' field.
-        // Old 'bonus' = KPI + Rewards + OLD manual bonus.
-        // It's safer to re-calculate total bonus based on components if they were saved, 
-        // but they aren't saved separately in columns.
-        // However, standard recalculation logic is in /calculate.
-        // For a quick patch, we can adjust the bonus field based on the delta or just re-calculate the whole thing.
+            let kpiBonus = 0;
+            let kpiTeamleadBonus = 0;
+            let kpiManagementBonus = 0;
+            try {
+                const monthKey = `${year}-${String(month).padStart(2, '0')}`;
+                const kpiPayrollRec = await resolveEmployeeKpiForPayroll(user_id, monthKey);
+                kpiBonus = kpiPayrollRec.primary.bonus;
+                kpiTeamleadBonus = kpiPayrollRec.teamleadBonus;
+                kpiManagementBonus = kpiPayrollRec.managementBonus;
+            } catch (e) { }
 
-        // Let's re-calculate to be safe.
-        // Actually, let's just update the record and then let the user "Calculate" if they want full sync,
-        // OR we implement the same logic as /calculate here.
+            let totalRewards = 0;
+            try {
+                const { data: vr } = await supabaseAdmin.from('violations_rewards').select('amount').eq('user_id', user_id).eq('month', month).eq('year', year).eq('type', 'reward');
+                if (vr) totalRewards = vr.reduce((s, r) => s + Number(r.amount), 0);
+            } catch (e) { }
 
-        // Re-calculating total bonus:
-        // We need KPI bonus and Rewards.
-        const month = record.month;
-        const year = record.year;
-        const user_id = record.user_id;
+            const newTotalBonus = kpiBonus + kpiTeamleadBonus + kpiManagementBonus + totalRewards + manualBonusTotal;
+            const newGrossSalary = (record.base_salary || 0) + (record.overtime_pay || 0) + (record.commission || 0) + newTotalBonus;
 
-        // KPI (from kpi_monthly locked records)
-        let kpiBonus = 0;
-        let kpiTeamleadBonus = 0;
-        let kpiManagementBonus = 0;
-        try {
-            const monthKey = `${year}-${String(month).padStart(2, '0')}`;
-            const kpiPayrollRec = await resolveEmployeeKpiForPayroll(user_id, monthKey);
-            kpiBonus = kpiPayrollRec.primary.bonus;
-            kpiTeamleadBonus = kpiPayrollRec.teamleadBonus;
-            kpiManagementBonus = kpiPayrollRec.managementBonus;
-        } catch (e) { }
+            const taxableIncome = newGrossSalary - 11000000;
+            const newPersonalTax = taxableIncome > 0 ? Math.floor(taxableIncome * 0.05) : 0;
 
-        // Rewards
-        let totalRewards = 0;
-        try {
-            const { data: vr } = await supabaseAdmin.from('violations_rewards').select('amount').eq('user_id', user_id).eq('month', month).eq('year', year).eq('type', 'reward');
-            if (vr) totalRewards = vr.reduce((s, r) => s + Number(r.amount), 0);
-        } catch (e) { }
+            const oldDeductionWithoutTax = (record.deduction || 0) - (record.personal_tax || 0);
+            const newDeduction = oldDeductionWithoutTax + newPersonalTax;
+            const newNetSalary = newGrossSalary - newDeduction;
 
-        const newTotalBonus = kpiBonus + kpiTeamleadBonus + kpiManagementBonus + totalRewards + manualBonusTotal;
-        const newGrossSalary = (record.base_salary || 0) + (record.overtime_pay || 0) + (record.commission || 0) + newTotalBonus;
+            let updQuery = supabaseAdmin
+                .from('salary_records')
+                .update({
+                    bonus_details,
+                    bonus: newTotalBonus,
+                    personal_tax: newPersonalTax,
+                    deduction: newDeduction,
+                    gross_salary: newGrossSalary,
+                    net_salary: newNetSalary,
+                    updated_at: new Date().toISOString()
+                })
+                .eq('id', id)
+                .or(NON_FINALIZED_SALARY_RECORD_STATUS_OR_FILTER);
+            if ('updated_at' in record) {
+                updQuery = record.updated_at === null ? updQuery.is('updated_at', null) : updQuery.eq('updated_at', record.updated_at);
+            }
+            const { data: updatedRows, error: updateErr } = await updQuery
+                .select(`*, user:users!salary_records_user_id_fkey(id, name, email, avatar, role, department, employee_code)`);
 
-        const taxableIncome = newGrossSalary - 11000000;
-        const newPersonalTax = taxableIncome > 0 ? Math.floor(taxableIncome * 0.05) : 0;
-
-        const oldDeductionWithoutTax = (record.deduction || 0) - (record.personal_tax || 0);
-        const newDeduction = oldDeductionWithoutTax + newPersonalTax;
-        const newNetSalary = newGrossSalary - newDeduction;
-
-        const { data: updated, error: updateErr } = await supabaseAdmin
-            .from('salary_records')
-            .update({
-                bonus_details,
-                bonus: newTotalBonus,
-                personal_tax: newPersonalTax,
-                deduction: newDeduction,
-                gross_salary: newGrossSalary,
-                net_salary: newNetSalary,
-                updated_at: new Date().toISOString()
-            })
-            .eq('id', id)
-            .select(`*, user:users!salary_records_user_id_fkey(id, name, email, avatar, role, department, employee_code)`)
-            .single();
-
-        if (updateErr) throw new ApiError('Lỗi cập nhật thưởng: ' + updateErr.message, 500);
+            if (updateErr) throw new ApiError('Lỗi cập nhật thưởng: ' + updateErr.message, 500);
+            if (!updatedRows || updatedRows.length !== 1) {
+                throw new ApiError('Phiếu lương đã bị chốt/duyệt/thanh toán, chỉnh sửa đồng thời, hoặc không tồn tại', 409);
+            }
+            return updatedRows[0];
+        });
 
         res.json({ status: 'success', data: { salary: updated } });
     } catch (error) {
@@ -1084,55 +1027,59 @@ router.patch('/:id/update-deduction', authenticate, requireManager, async (req: 
         const { id } = req.params;
         const { deduction_details } = req.body;
 
-        const { data: record, error: getErr } = await supabaseAdmin
-            .from('salary_records')
-            .select('*')
-            .eq('id', id)
-            .single();
+        const updated = await withPayrollAdvanceSyncLock(async () => {
+            const { data: record, error: getErr } = await supabaseAdmin
+                .from('salary_records')
+                .select('*')
+                .eq('id', id)
+                .single();
 
-        if (getErr || !record) throw new ApiError('Không tìm thấy phiếu lương', 404);
-        if (record.status === 'locked' || record.status === 'paid') {
-            throw new ApiError('Phiếu lương đã chốt hoặc thanh toán, không thể sửa', 400);
-        }
+            if (getErr || !record) throw new ApiError('Không tìm thấy phiếu lương', 404);
+            if (isFinalizedSalaryRecordStatus(record.status)) {
+                throw new ApiError('Phiếu lương đã chốt/duyệt/thanh toán, không thể sửa', 409);
+            }
 
-        // Calculate manual deduction total
-        const byDaySum = (deduction_details.byDay || []).reduce((s: number, d: any) => s + (d.amount || 0) * (d.count || 1), 0);
-        const otherSum = (deduction_details.other || []).reduce((s: number, d: any) => s + (d.amount || 0) * (d.count || 1), 0);
-        const manualDeductionTotal = byDaySum + otherSum;
+            const manualDeductionTotal = sumManualAdjustmentDetails(deduction_details);
+            const grossSalary = record.gross_salary || 0;
+            const socialInsurance = record.social_insurance || 0;
+            const healthInsurance = record.health_insurance || 0;
+            const totalAdvances = record.advances || 0;
 
-        // Recalculate totals
-        const grossSalary = record.gross_salary || 0;
-        const socialInsurance = record.social_insurance || 0;
-        const healthInsurance = record.health_insurance || 0;
-        const totalAdvances = record.advances || 0;
+            let tableViolations = 0;
+            try {
+                const { data: vr } = await supabaseAdmin.from('violations_rewards').select('amount').eq('user_id', record.user_id).eq('month', record.month).eq('year', record.year).eq('type', 'violation');
+                if (vr) tableViolations = vr.reduce((s, r) => s + Number(r.amount), 0);
+            } catch (e) { }
 
-        // Table violations from violations_rewards
-        let tableViolations = 0;
-        try {
-            const { data: vr } = await supabaseAdmin.from('violations_rewards').select('amount').eq('user_id', record.user_id).eq('month', record.month).eq('year', record.year).eq('type', 'violation');
-            if (vr) tableViolations = vr.reduce((s, r) => s + Number(r.amount), 0);
-        } catch (e) { }
+            const taxableIncome = grossSalary - 11000000;
+            const personalTax = taxableIncome > 0 ? Math.floor(taxableIncome * 0.05) : 0;
 
-        const taxableIncome = grossSalary - 11000000;
-        const personalTax = taxableIncome > 0 ? Math.floor(taxableIncome * 0.05) : 0;
+            const newDeduction = socialInsurance + healthInsurance + personalTax + totalAdvances + tableViolations + manualDeductionTotal;
+            const newNetSalary = grossSalary - newDeduction;
 
-        const newDeduction = socialInsurance + healthInsurance + personalTax + totalAdvances + tableViolations + manualDeductionTotal;
-        const newNetSalary = grossSalary - newDeduction;
+            let updQuery = supabaseAdmin
+                .from('salary_records')
+                .update({
+                    deduction_details,
+                    personal_tax: personalTax,
+                    deduction: newDeduction,
+                    net_salary: newNetSalary,
+                    updated_at: new Date().toISOString()
+                })
+                .eq('id', id)
+                .or(NON_FINALIZED_SALARY_RECORD_STATUS_OR_FILTER);
+            if ('updated_at' in record) {
+                updQuery = record.updated_at === null ? updQuery.is('updated_at', null) : updQuery.eq('updated_at', record.updated_at);
+            }
+            const { data: updatedRows, error: updateErr } = await updQuery
+                .select(`*, user:users!salary_records_user_id_fkey(id, name, email, avatar, role, department, employee_code)`);
 
-        const { data: updated, error: updateErr } = await supabaseAdmin
-            .from('salary_records')
-            .update({
-                deduction_details,
-                personal_tax: personalTax,
-                deduction: newDeduction,
-                net_salary: newNetSalary,
-                updated_at: new Date().toISOString()
-            })
-            .eq('id', id)
-            .select(`*, user:users!salary_records_user_id_fkey(id, name, email, avatar, role, department, employee_code)`)
-            .single();
-
-        if (updateErr) throw new ApiError('Lỗi cập nhật khấu trừ: ' + updateErr.message, 500);
+            if (updateErr) throw new ApiError('Lỗi cập nhật khấu trừ: ' + updateErr.message, 500);
+            if (!updatedRows || updatedRows.length !== 1) {
+                throw new ApiError('Phiếu lương đã bị chốt/duyệt/thanh toán, chỉnh sửa đồng thời, hoặc không tồn tại', 409);
+            }
+            return updatedRows[0];
+        });
 
         res.json({ status: 'success', data: { salary: updated } });
     } catch (error) {
@@ -1145,20 +1092,26 @@ router.patch('/:id/approve', authenticate, requireManager, async (req: Authentic
     try {
         const { id } = req.params;
 
-        const { data: salary, error } = await supabaseAdmin
-            .from('salary_records')
-            .update({
-                status: 'approved',
-                approved_by: req.user!.id,
-                approved_at: new Date().toISOString(),
-            })
-            .eq('id', id)
-            .select()
-            .single();
+        const salary = await withPayrollAdvanceSyncLock(async () => {
+            const { data: updatedRows, error } = await supabaseAdmin
+                .from('salary_records')
+                .update({
+                    status: 'approved',
+                    approved_by: req.user!.id,
+                    approved_at: new Date().toISOString(),
+                })
+                .eq('id', id)
+                .or('status.is.null,status.not.in.(paid,locked)')
+                .select();
 
-        if (error) {
-            throw new ApiError('Lỗi khi duyệt lương', 500);
-        }
+            if (error) {
+                throw new ApiError('Lỗi khi duyệt lương: ' + error.message, 500);
+            }
+            if (!updatedRows || updatedRows.length !== 1) {
+                throw new ApiError('Không tìm thấy phiếu lương hoặc phiếu lương đã thanh toán/khóa', 409);
+            }
+            return updatedRows[0];
+        });
 
         res.json({
             status: 'success',
@@ -1195,73 +1148,79 @@ router.patch('/:id/pay', authenticate, requireAccountant, async (req: Authentica
         const { id } = req.params;
         const { payment_method, payment_date, notes, amount } = req.body;
 
-        // 1. Lấy thông tin phiếu lương
-        const { data: salary, error: fetchError } = await supabaseAdmin
-            .from('salary_records')
-            .select(`
-                *,
-                user:users!salary_records_user_id_fkey(name, employee_code, phone)
-            `)
-            .eq('id', id)
-            .single();
+        const updatedSalary = await withPayrollAdvanceSyncLock(async () => {
+            // 1. Lấy thông tin phiếu lương
+            const { data: salary, error: fetchError } = await supabaseAdmin
+                .from('salary_records')
+                .select(`
+                    *,
+                    user:users!salary_records_user_id_fkey(name, employee_code, phone)
+                `)
+                .eq('id', id)
+                .single();
 
-        if (fetchError || !salary) {
-            throw new ApiError('Không tìm thấy phiếu lương', 404);
-        }
+            if (fetchError || !salary) {
+                throw new ApiError('Không tìm thấy phiếu lương', 404);
+            }
 
-        if (salary.status === 'paid') {
-            throw new ApiError('Phiếu lương này đã được thanh toán', 400);
-        }
+            if (salary.status === 'paid') {
+                throw new ApiError('Phiếu lương này đã được thanh toán', 400);
+            }
 
-        const requestedAmount = Number(amount);
-        const netSalary = Number.isFinite(requestedAmount) && requestedAmount > 0
-            ? requestedAmount
-            : Number(salary.net_salary || 0);
-        const code = await generatePCCOde();
+            const requestedAmount = Number(amount);
+            const netSalary = Number.isFinite(requestedAmount) && requestedAmount > 0
+                ? requestedAmount
+                : Number(salary.net_salary || 0);
+            const code = await generatePCCOde();
 
-        // 2. Tạo phiếu chi (Transaction)
-        const { error: transError } = await supabaseAdmin
-            .from('transactions')
-            .insert({
-                code,
-                type: 'expense',
-                category: 'Lương nhân viên',
-                amount: netSalary,
-                payment_method: payment_method || 'transfer',
-                notes: notes || `Chi lương cho nhân viên ${salary.user?.name || ''} tháng ${salary.month}/${salary.year}`,
-                date: payment_date || new Date().toISOString().split('T')[0],
-                status: 'approved',
-                created_by: req.user!.id,
-                approved_by: req.user!.id,
-                approved_at: new Date().toISOString(),
-                metadata: {
-                    payer_name: salary.user?.name,
-                    customer_code: salary.user?.employee_code || `NV${salary.user_id?.slice(0, 6).toUpperCase()}`,
-                    customer_phone: salary.user?.phone || 'N/A'
-                }
-            });
+            // 2. Tạo phiếu chi (Transaction)
+            const { error: transError } = await supabaseAdmin
+                .from('transactions')
+                .insert({
+                    code,
+                    type: 'expense',
+                    category: 'Lương nhân viên',
+                    amount: netSalary,
+                    payment_method: payment_method || 'transfer',
+                    notes: notes || `Chi lương cho nhân viên ${salary.user?.name || ''} tháng ${salary.month}/${salary.year}`,
+                    date: payment_date || new Date().toISOString().split('T')[0],
+                    status: 'approved',
+                    created_by: req.user!.id,
+                    approved_by: req.user!.id,
+                    approved_at: new Date().toISOString(),
+                    metadata: {
+                        payer_name: salary.user?.name,
+                        customer_code: salary.user?.employee_code || `NV${salary.user_id?.slice(0, 6).toUpperCase()}`,
+                        customer_phone: salary.user?.phone || 'N/A'
+                    }
+                });
 
-        if (transError) {
-            console.error('[SalaryPay] Error creating transaction:', transError);
-            throw new ApiError('Lỗi khi tạo phiếu chi: ' + transError.message, 500);
-        }
+            if (transError) {
+                console.error('[SalaryPay] Error creating transaction:', transError);
+                throw new ApiError('Lỗi khi tạo phiếu chi: ' + transError.message, 500);
+            }
 
-        // 3. Cập nhật phiếu lương
-        const { data: updatedSalary, error: updateError } = await supabaseAdmin
-            .from('salary_records')
-            .update({
-                status: 'paid',
-                payment_method: payment_method || 'bank_transfer',
-                paid_at: payment_date || new Date().toISOString(),
-                paid_by: req.user!.id,
-            })
-            .eq('id', id)
-            .select()
-            .single();
+            // 3. Cập nhật phiếu lương (guarded against duplicate pay)
+            const { data: updatedRows, error: updateError } = await supabaseAdmin
+                .from('salary_records')
+                .update({
+                    status: 'paid',
+                    payment_method: payment_method || 'bank_transfer',
+                    paid_at: payment_date || new Date().toISOString(),
+                    paid_by: req.user!.id,
+                })
+                .eq('id', id)
+                .or('status.is.null,status.neq.paid')
+                .select();
 
-        if (updateError) {
-            throw new ApiError('Lỗi khi cập nhật trạng thái thanh toán', 500);
-        }
+            if (updateError) {
+                throw new ApiError('Lỗi khi cập nhật trạng thái thanh toán: ' + updateError.message, 500);
+            }
+            if (!updatedRows || updatedRows.length !== 1) {
+                throw new ApiError('Phiếu lương đã được thanh toán đồng thời', 409);
+            }
+            return updatedRows[0];
+        });
 
         res.json({
             status: 'success',

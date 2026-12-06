@@ -508,6 +508,9 @@ export const orderProductsApi = {
 
     resetServices: (id: string) =>
         api.patch<ApiResponse<any>>(`/order-products/${id}/reset-services`, {}),
+
+    returnToTech: (id: string, data?: { reason?: string }) =>
+        api.post<ApiResponse<any>>(`/order-products/${id}/return-to-tech`, data || {}),
 };
 
 // Order Items API
@@ -594,6 +597,9 @@ export const orderItemsApi = {
         delivery_received_at?: string | null;
         sales_step_data?: Record<string, unknown>;
     }) => api.patch<ApiResponse<any>>(`/order-items/${id}/after-sale-data`, data),
+
+    returnToTech: (id: string, data?: { reason?: string }) =>
+        api.post<ApiResponse<any>>(`/order-items/${id}/return-to-tech`, data || {}),
 };
 
 // Requests API (admin/manager - Mua phụ kiện, Gửi Đối Tác, Xin gia hạn)
@@ -894,8 +900,45 @@ export const kpiApi = {
     getEmployeeAssignments: (params?: { role?: string; department?: string; status?: string }) =>
         api.get<ApiResponse<{ employees: any[]; policies: any[] }>>('/kpi/employee-assignments', { params }),
 
-    batchAssignPolicies: (data: { assignments: Array<{ employee_id: string; policy_id: string | null }> }) =>
-        api.post<ApiResponse<{ updated: number; errors: number; results: any[]; errors_detail: any[] }>>('/kpi/employee-assignments', data),
+    getAssignmentOperationStatus: (idempotencyKey: string) =>
+        api.get<ApiResponse<{
+            found: boolean;
+            status?: 'committed' | 'fenced';
+            idempotencyKey?: string;
+            requestHash?: string;
+            responsePayload?: { results?: any[]; removed_ids?: string[] };
+            createdAt?: string;
+        }>>(`/kpi/employee-assignments/idempotency/${encodeURIComponent(idempotencyKey)}`),
+
+    fenceAssignmentOperation: (idempotencyKey: string) =>
+        api.post<ApiResponse<{
+            outcome: 'committed' | 'fenced';
+            idempotencyKey: string;
+            requestHash?: string;
+            responsePayload?: { results?: any[]; removed_ids?: string[] };
+            createdAt?: string;
+        }>>(`/kpi/employee-assignments/idempotency/${encodeURIComponent(idempotencyKey)}/fence`),
+
+    batchAssignPolicies: (
+        data: {
+            assignments?: Array<{
+                employee_id: string;
+                policy_id: string | null;
+                assignment_type?: 'primary' | 'secondary';
+                compensation_bucket?: string;
+            }>;
+            removals?: string[];
+            idempotency_key?: string;
+        },
+        idempotencyKey?: string
+    ) => {
+        const effectiveKey = idempotencyKey || data.idempotency_key;
+        return api.post<ApiResponse<{ created?: number; removed?: number; updated?: number; errors: number; results: any[]; removed_ids?: string[]; errors_detail: any[]; replayed?: boolean }>>(
+            '/kpi/employee-assignments',
+            effectiveKey ? { ...data, idempotency_key: effectiveKey } : data,
+            effectiveKey ? { headers: { 'Idempotency-Key': effectiveKey } } : undefined
+        );
+    },
 
     removeAssignment: (id: string) =>
         api.delete<ApiResponse<void>>(`/kpi/employee-assignments/${id}`),

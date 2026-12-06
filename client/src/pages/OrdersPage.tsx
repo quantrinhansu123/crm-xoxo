@@ -76,7 +76,7 @@ export function OrdersPage() {
     // Fetch data on mount and when navigating back to this page
     useEffect(() => {
         fetchOrders({ limit: 500 });
-        fetchCustomers({ status: 'active' }); // Only fetch active customers
+        fetchCustomers({ status: 'active', limit: 1000 }); // Only fetch active customers
         fetchProducts({ status: 'active' });
         fetchServices({ status: 'active' });
         fetchPackages();
@@ -143,6 +143,29 @@ export function OrdersPage() {
         // 2. Đã Lưu trữ (after4 / Care khen / Bảo hành) → cột Lưu trữ
         if (allItems.some((it) => isArchivedToCareWarranty(it as any))) {
             return 'archived';
+        }
+
+        // 2b. Sản phẩm đã sang giai đoạn After Sale (after1 / after1_debt / after2 / after3)
+        // Ưu tiên kiểm tra trước trạng thái bước kỹ thuật để không bị kẹt ở cột "Đang thực hiện"
+        const activeAfterStages = new Set(['after1', 'after1_debt', 'after2', 'after3']);
+        const headItem = (group.product || group.services?.[0]) as any;
+        if (headItem) {
+            const headPhase = headItem.current_phase;
+            const headAfterStage = headItem.after_sale_stage;
+            const headPhaseStage = headItem.phase_stage;
+            const isExplicitAfterSale =
+                headPhase === 'after_sale'
+                || (
+                    headPhase !== 'sales'
+                    && headPhase !== 'workflow'
+                    && (
+                        (!!headAfterStage && activeAfterStages.has(headAfterStage))
+                        || (!!headPhaseStage && activeAfterStages.has(headPhaseStage))
+                    )
+                );
+            if (isExplicitAfterSale) {
+                return 'after_sale';
+            }
         }
 
         if (!itemStatus) {

@@ -2,6 +2,13 @@ import { Router } from 'express';
 import { supabaseAdmin } from '../config/supabase.js';
 import { authenticate, AuthenticatedRequest } from '../middleware/auth.js';
 import { ApiError } from '../middleware/errorHandler.js';
+import {
+    isMissingReturnToTechRpcError,
+    runCheckedAuditWrites,
+    runCompensatingRollback,
+    wrapMutationWithRollbackErrors,
+    type NamedSupabaseStep,
+} from '../utils/returnToTechHelper.js';
 import { checkAndCompleteOrder } from '../utils/orderHelper.js';
 import {
     buildServiceEventBase,
@@ -172,12 +179,15 @@ router.patch('/:id/status', authenticate, async (req: AuthenticatedRequest, res,
         if (['step1', 'step2', 'step3', 'step4'].includes(status)) {
             updateData.current_phase = 'sales';
             updateData.phase_stage = status;
+            updateData.after_sale_stage = null;
         } else if (status === 'step5') {
             updateData.current_phase = 'workflow';
             updateData.phase_stage = 'waiting';
+            updateData.after_sale_stage = null;
         } else if (['processing'].includes(status)) {
             updateData.current_phase = 'workflow';
             updateData.phase_stage = 'room_active';
+            updateData.after_sale_stage = null;
         } else if (status === 'completed') {
             updateData.completed_at = new Date().toISOString();
             updateData.current_phase = 'workflow';
@@ -1089,6 +1099,393 @@ router.patch('/:id/after-sale-data', authenticate, async (req: AuthenticatedRequ
             data: product,
             message: 'Đã cập nhật thông tin after-sale'
         });
+    } catch (error) {
+        next(error);
+    }
+});
+
+// Return order_product from After Sale back to its previous technical workflow room for rework
+router.post('/:id/return-to-tech', authenticate, async (req: AuthenticatedRequest, res, next) => {
+    try {
+        const { id } = req.params;
+        const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+        const now = new Date().toISOString();
+
+        // Ưu tiên gọi PostgreSQL RPC transaction nguyên tử (nếu migration đã được apply)
+        const { data: rpcData, error: rpcErr } = await supabaseAdmin.rpc('return_order_product_to_tech', {
+            p_product_id: id,
+            p_reason: reason || null,
+            p_user_id: req.user?.id || null,
+        });
+
+        if (!rpcErr && rpcData) {
+            const deptNames: string[] = Array.isArray((rpcData as any).department_names)
+                ? (rpcData as any).department_names
+                : [];
+            return res.json({
+                status: 'success',
+                data: rpcData,
+                message: deptNames.length > 0
+                    ? `Đã trả sản phẩm về phòng ${deptNames.join(', ')} để làm lại`
+                    : 'Đã trả sản phẩm về quy trình kỹ thuật để làm lại',
+            });
+        }
+
+        if (rpcErr) {
+            const rpcMsg = String(rpcErr.message || '');
+            if (!isMissingReturnToTechRpcError(rpcErr, 'return_order_product_to_tech')) {
+                if (rpcErr.code === 'P0002' || rpcMsg.includes('ORDER_PRODUCT_NOT_FOUND')) {
+                    throw new ApiError('Không tìm thấy sản phẩm', 404);
+                }
+                throw new ApiError('Lỗi khi trả sản phẩm về phòng kỹ thuật: ' + rpcMsg, 500);
+            }
+        }
+
+        const { data: product, error: prodErr } = await supabaseAdmin
+            .from('order_products')
+            .select('id, order_id, name, product_code, status, after_sale_stage, current_phase, phase_stage, completed_at')
+            .eq('id', id)
+            .maybeSingle();
+
+        if (prodErr) {
+            throw new ApiError('Lỗi truy vấn sản phẩm: ' + prodErr.message, 500);
+        }
+        if (!product) {
+            throw new ApiError('Không tìm thấy sản phẩm', 404);
+        }
+
+        const { data: services, error: servicesErr } = await supabaseAdmin
+            .from('order_product_services')
+            .select('id, item_name, status, current_phase, phase_stage, completed_at')
+            .eq('order_product_id', id);
+
+        if (servicesErr) {
+            throw new ApiError('Lỗi truy vấn dịch vụ của sản phẩm: ' + servicesErr.message, 500);
+        }
+
+        // Retry/idempotency guard trong JS fallback: nếu sản phẩm đã ở quy trình kỹ thuật (không còn after_sale_stage),
+        // trả về trạng thái hiện tại, KHÔNG mở lại bước hoàn thành trước đó và KHÔNG ghi trùng log.
+        if (product.current_phase === 'workflow' && !product.after_sale_stage) {
+            const existingSvcIds = (services || []).map((s: any) => s.id);
+            let activeStepIds: string[] = [];
+            let activeDeptNames: string[] = [];
+            if (existingSvcIds.length > 0) {
+                const { data: activeSteps, error: activeStepsErr } = await supabaseAdmin
+                    .from('order_item_steps')
+                    .select('id, step_name, status, department:departments(id, name)')
+                    .in('order_product_service_id', existingSvcIds)
+                    .in('status', ['assigned', 'in_progress']);
+                if (activeStepsErr) {
+                    throw new ApiError('Lỗi truy vấn bước kỹ thuật đang mở: ' + activeStepsErr.message, 500);
+                }
+                activeStepIds = (activeSteps || []).map((s: any) => s.id);
+                activeDeptNames = Array.from(
+                    new Set(
+                        (activeSteps || [])
+                            .map((s: any) => {
+                                const dept = Array.isArray(s.department) ? s.department[0] : s.department;
+                                return dept?.name || s.step_name || null;
+                            })
+                            .filter(Boolean) as string[]
+                    )
+                );
+            }
+            return res.json({
+                status: 'success',
+                data: {
+                    product,
+                    reopened_step_ids: activeStepIds,
+                    department_names: activeDeptNames,
+                    already_in_workflow: true,
+                },
+                message: activeDeptNames.length > 0
+                    ? `Sản phẩm đã ở phòng ${activeDeptNames.join(', ')} để làm lại`
+                    : 'Sản phẩm đã ở quy trình kỹ thuật để làm lại',
+            });
+        }
+
+        let previousOrderStatus: string | null = null;
+        if (product.order_id) {
+            const { data: orderRow, error: orderFetchErr } = await supabaseAdmin
+                .from('orders')
+                .select('status')
+                .eq('id', product.order_id)
+                .maybeSingle();
+            if (orderFetchErr) {
+                throw new ApiError('Lỗi truy vấn trạng thái đơn hàng: ' + orderFetchErr.message, 500);
+            }
+            previousOrderStatus = orderRow?.status ?? null;
+        }
+
+        const serviceList = services || [];
+        const serviceIds = serviceList.map((s: any) => s.id);
+        const reopenedDeptNames: string[] = [];
+        const reopenedStepIds: string[] = [];
+        const reopenedByService = new Map<string, { stepId: string | null; deptName: string | null }>();
+
+        // Snapshot để rollback có kiểm tra lỗi nếu có lỗi giữa chừng (khi RPC chưa được apply trên DB)
+        const mutatedStepSnapshots: Array<{ id: string; status: string; completed_at: string | null; notes: string | null }> = [];
+        const mutatedServiceSnapshots: Array<{ id: string; status: string; current_phase: string | null; phase_stage: string | null; completed_at: string | null }> = [];
+        let productMutated = false;
+        let orderStatusMutated = false;
+
+        const rollbackMutations = async (): Promise<string[]> => {
+            const rollbackSteps: NamedSupabaseStep[] = [];
+            if (orderStatusMutated && product.order_id && previousOrderStatus !== null) {
+                rollbackSteps.push({
+                    label: `orders(${product.order_id})`,
+                    run: async () =>
+                        supabaseAdmin
+                            .from('orders')
+                            .update({ status: previousOrderStatus })
+                            .eq('id', product.order_id),
+                });
+            }
+            if (productMutated) {
+                rollbackSteps.push({
+                    label: `order_products(${id})`,
+                    run: async () =>
+                        supabaseAdmin
+                            .from('order_products')
+                            .update({
+                                status: product.status,
+                                current_phase: product.current_phase,
+                                phase_stage: product.phase_stage,
+                                after_sale_stage: product.after_sale_stage,
+                                completed_at: product.completed_at,
+                            })
+                            .eq('id', id),
+                });
+            }
+            for (const svcSnap of [...mutatedServiceSnapshots].reverse()) {
+                rollbackSteps.push({
+                    label: `order_product_services(${svcSnap.id})`,
+                    run: async () =>
+                        supabaseAdmin
+                            .from('order_product_services')
+                            .update({
+                                status: svcSnap.status,
+                                current_phase: svcSnap.current_phase,
+                                phase_stage: svcSnap.phase_stage,
+                                completed_at: svcSnap.completed_at,
+                            })
+                            .eq('id', svcSnap.id),
+                });
+            }
+            for (const stepSnap of [...mutatedStepSnapshots].reverse()) {
+                rollbackSteps.push({
+                    label: `order_item_steps(${stepSnap.id})`,
+                    run: async () =>
+                        supabaseAdmin
+                            .from('order_item_steps')
+                            .update({
+                                status: stepSnap.status,
+                                completed_at: stepSnap.completed_at,
+                                notes: stepSnap.notes,
+                            })
+                            .eq('id', stepSnap.id),
+                });
+            }
+            return runCompensatingRollback('return-to-tech', rollbackSteps);
+        };
+
+        try {
+            if (serviceIds.length > 0) {
+                const { data: allSteps, error: stepsErr } = await supabaseAdmin
+                    .from('order_item_steps')
+                    .select('id, order_product_service_id, step_order, step_name, status, completed_at, notes, department_id, department:departments(id, name)')
+                    .in('order_product_service_id', serviceIds)
+                    .order('step_order', { ascending: false });
+
+                if (stepsErr) {
+                    throw new ApiError('Lỗi truy vấn các bước kỹ thuật của sản phẩm: ' + stepsErr.message, 500);
+                }
+
+                const stepsByService = new Map<string, any[]>();
+                for (const step of allSteps || []) {
+                    const key = step.order_product_service_id;
+                    if (!stepsByService.has(key)) stepsByService.set(key, []);
+                    stepsByService.get(key)!.push(step);
+                }
+
+                const reworkNote = `[Khách chưa ưng - làm lại]${reason ? ` ${reason}` : ''}`;
+
+                for (const svc of serviceList) {
+                    const svcId = svc.id;
+                    const svcSteps = stepsByService.get(svcId) || [];
+                    // Nếu dịch vụ đã có bước đang mở (assigned/in_progress), giữ nguyên bước đó để tránh mở thêm bước lịch sử thứ 2
+                    const alreadyActiveStep =
+                        svcSteps.find((s: any) => s.status === 'assigned' || s.status === 'in_progress') || null;
+                    const targetStep = alreadyActiveStep ||
+                        svcSteps
+                            .filter((s: any) => s.status === 'completed')
+                            .sort((a: any, b: any) => {
+                                const ta = a.completed_at ? new Date(a.completed_at).getTime() : 0;
+                                const tb = b.completed_at ? new Date(b.completed_at).getTime() : 0;
+                                if (tb !== ta) return tb - ta;
+                                return (b.step_order || 0) - (a.step_order || 0);
+                            })[0] ||
+                        svcSteps[0] ||
+                        null;
+
+                    let serviceDeptName: string | null = null;
+                    if (targetStep) {
+                        const dept = Array.isArray(targetStep.department) ? targetStep.department[0] : targetStep.department;
+                        serviceDeptName = dept?.name || targetStep.step_name || null;
+                        if (serviceDeptName && !reopenedDeptNames.includes(serviceDeptName)) {
+                            reopenedDeptNames.push(serviceDeptName);
+                        }
+                        reopenedStepIds.push(targetStep.id);
+
+                        if (!alreadyActiveStep) {
+                            const mergedNotes = targetStep.notes ? `${targetStep.notes}\n${reworkNote}` : reworkNote;
+                            const { error: stepUpdateErr } = await supabaseAdmin
+                                .from('order_item_steps')
+                                .update({
+                                    status: 'assigned',
+                                    completed_at: null,
+                                    notes: mergedNotes,
+                                    updated_at: now,
+                                })
+                                .eq('id', targetStep.id);
+
+                            if (stepUpdateErr) {
+                                throw new ApiError('Lỗi mở lại bước kỹ thuật: ' + stepUpdateErr.message, 500);
+                            }
+                            mutatedStepSnapshots.push({
+                                id: targetStep.id,
+                                status: targetStep.status,
+                                completed_at: targetStep.completed_at,
+                                notes: targetStep.notes,
+                            });
+                        }
+                    }
+
+                    reopenedByService.set(svcId, {
+                        stepId: targetStep?.id || null,
+                        deptName: serviceDeptName,
+                    });
+
+                    const { error: svcUpdateErr } = await supabaseAdmin
+                        .from('order_product_services')
+                        .update({
+                            status: 'in_progress',
+                            current_phase: 'workflow',
+                            phase_stage: targetStep ? 'room_active' : 'waiting',
+                            completed_at: null,
+                            updated_at: now,
+                        })
+                        .eq('id', svcId);
+
+                    if (svcUpdateErr) {
+                        throw new ApiError('Lỗi cập nhật dịch vụ về quy trình kỹ thuật: ' + svcUpdateErr.message, 500);
+                    }
+                    mutatedServiceSnapshots.push({
+                        id: svcId,
+                        status: svc.status,
+                        current_phase: svc.current_phase,
+                        phase_stage: svc.phase_stage,
+                        completed_at: svc.completed_at,
+                    });
+                }
+            }
+
+            const nextPhaseStage = reopenedStepIds.length > 0 ? 'room_active' : 'waiting';
+            const { data: updatedProduct, error: updateErr } = await supabaseAdmin
+                .from('order_products')
+                .update({
+                    status: 'processing',
+                    current_phase: 'workflow',
+                    phase_stage: nextPhaseStage,
+                    after_sale_stage: null,
+                    completed_at: null,
+                    updated_at: now,
+                })
+                .eq('id', id)
+                .select()
+                .single();
+
+            if (updateErr || !updatedProduct) {
+                throw new ApiError('Lỗi khi trả sản phẩm về phòng kỹ thuật: ' + (updateErr?.message || 'Không thể cập nhật'), 500);
+            }
+            productMutated = true;
+
+            if (product.order_id && previousOrderStatus !== 'cancelled') {
+                const { error: orderUpdateErr } = await supabaseAdmin
+                    .from('orders')
+                    .update({ status: 'in_progress', updated_at: now })
+                    .eq('id', product.order_id)
+                    .neq('status', 'cancelled');
+
+                if (orderUpdateErr) {
+                    throw new ApiError('Lỗi cập nhật trạng thái đơn hàng: ' + orderUpdateErr.message, 500);
+                }
+                orderStatusMutated = true;
+            }
+
+            const auditSteps: NamedSupabaseStep[] = [];
+            if (product.order_id) {
+                auditSteps.push({
+                    label: 'order_after_sale_stage_log',
+                    run: async () =>
+                        supabaseAdmin.from('order_after_sale_stage_log').insert({
+                            order_id: product.order_id,
+                            from_stage: product.after_sale_stage || 'after1',
+                            to_stage: 'workflow',
+                            notes: `Trả SP ${product.name || product.product_code || ''} về phòng kỹ thuật cũ${reopenedDeptNames.length > 0 ? ` (${reopenedDeptNames.join(', ')})` : ''}${reason ? `: ${reason}` : ''}`,
+                            created_by: req.user?.id || null,
+                        }),
+                });
+                auditSteps.push({
+                    label: 'order_item_status_log',
+                    run: async () =>
+                        supabaseAdmin.from('order_item_status_log').insert({
+                            order_id: product.order_id,
+                            entity_type: 'order_product',
+                            entity_id: id,
+                            from_status: product.after_sale_stage || 'after_sale',
+                            to_status: 'processing',
+                            reason: reason || 'Khách chưa ưng, yêu cầu hoàn thiện lại',
+                            notes: reopenedDeptNames.length > 0 ? `Trả lại phòng: ${reopenedDeptNames.join(', ')}` : 'Trả lại quy trình kỹ thuật',
+                            photos: [],
+                            created_by: req.user?.id || null,
+                        }),
+                });
+            }
+            for (const svcId of serviceIds) {
+                const svcReopened = reopenedByService.get(svcId);
+                auditSteps.push({
+                    label: `order_workflow_step_log(${svcId})`,
+                    run: async () =>
+                        supabaseAdmin.from('order_workflow_step_log').insert({
+                            entity_id: svcId,
+                            order_item_step_id: svcReopened?.stepId || null,
+                            action: 'returned_to_tech',
+                            step_name: svcReopened?.deptName || 'Phòng kỹ thuật',
+                            notes: `Khách chưa ưng — trả lại phòng kỹ thuật cũ${reason ? `: ${reason}` : ''}`,
+                            created_by: req.user?.id || null,
+                        }),
+                });
+            }
+
+            const auditWarnings = await runCheckedAuditWrites('return-to-tech', auditSteps);
+
+            res.json({
+                status: 'success',
+                data: {
+                    product: updatedProduct,
+                    reopened_step_ids: reopenedStepIds,
+                    department_names: reopenedDeptNames,
+                    ...(auditWarnings.length > 0 ? { audit_warnings: auditWarnings } : {}),
+                },
+                message: reopenedDeptNames.length > 0
+                    ? `Đã trả sản phẩm về phòng ${reopenedDeptNames.join(', ')} để làm lại`
+                    : 'Đã trả sản phẩm về quy trình kỹ thuật để làm lại',
+            });
+        } catch (mutationErr) {
+            const rollbackErrors = await rollbackMutations();
+            throw wrapMutationWithRollbackErrors('return-to-tech', mutationErr, rollbackErrors);
+        }
     } catch (error) {
         next(error);
     }

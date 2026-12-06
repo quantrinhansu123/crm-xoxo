@@ -12,7 +12,7 @@ import {
     recordProductDepositPayments,
     syncOrderPaymentsToCashBook,
 } from '../utils/paymentRecordsHelper.js';
-import { notifyCrmMaster } from '../utils/webhookNotifier.js';
+import { fireWebhook, notifyCrmMaster } from '../utils/webhookNotifier.js';
 import { buildCrmOrderUrl, getManagerRecipients, notifyCrmMasterUser } from '../utils/n8nCrmEvents.js';
 import { deleteOrderCascade } from '../utils/orderDeletionHelper.js';
 
@@ -2649,6 +2649,34 @@ router.post('/:id/extension-request', authenticate, async (req: AuthenticatedReq
                 extension_request: row,
                 reason: reason.trim(),
                 new_deadline: new_due_at || null,
+            });
+        }
+
+        // Bắn webhook thông báo xin gia hạn tới n8n & Quản lý (CRM Master)
+        const orderCode = context?.order?.order_code || null;
+        fireWebhook('extension.request.created', {
+            order_id: id,
+            order_code: orderCode || 'N/A',
+            technician_name: req.user?.name || 'N/A',
+            reason: reason.trim(),
+            new_due_at: new_due_at || null,
+        });
+
+        const managers = await getManagerRecipients();
+        const notifiedIds = new Set<string>(context?.salesUser?.id ? [context.salesUser.id] : []);
+        for (const manager of managers) {
+            if (notifiedIds.has(manager.id)) continue;
+            notifiedIds.add(manager.id);
+            notifyCrmMasterUser('extension.request.created', {
+                target_user_id: manager.id,
+                target_role: manager.role || 'manager',
+                channel: 'telegram',
+                order: { id, order_code: orderCode },
+                reason: reason.trim(),
+                new_deadline: new_due_at || null,
+                requester_id: req.user!.id,
+                technician_name: req.user?.name || null,
+                links: { crm_order_url: buildCrmOrderUrl(id) },
             });
         }
 

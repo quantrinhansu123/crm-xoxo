@@ -1,5 +1,11 @@
 import { supabaseAdmin } from '../config/supabase.js';
-import { fireWebhook } from './webhookNotifier.js';
+import {
+    areWebhookEndpointsEqual,
+    createWebhookEventId,
+    fireWebhook,
+    isN8nWebhookConfigured,
+    notifyCrmMaster,
+} from './webhookNotifier.js';
 import { enrichFinanceWebhookPayload } from './webhookPayloadAliases.js';
 
 type Actor = {
@@ -49,16 +55,39 @@ export async function notifyFinanceEvent({
     recipientRoles = ['admin', 'manager', 'accountant'],
     recipientUserIds = [],
 }: NotifyFinanceEventParams): Promise<void> {
+    const eventId =
+        typeof data.event_id === 'string' && data.event_id.trim()
+            ? data.event_id.trim()
+            : data.transaction_id
+                ? `${event}:${data.transaction_id}`
+                : createWebhookEventId();
+
     const payload = enrichFinanceWebhookPayload(event, {
         ...data,
         event,
+        event_id: eventId,
         actor_id: actor?.id,
         actor_name: actor?.name,
         actor_role: actor?.role,
         occurred_at: new Date().toISOString(),
     }, actor);
 
-    fireWebhook(event, payload);
+    if (event === 'payment_voucher.created') {
+        // Phiếu chi dùng chung 1 event_id để downstream có thể chống trùng lặp.
+        // Luôn gửi CRM Master (luồng Telegram chính); chỉ gửi thêm N8N_WEBHOOK_URL khi cấu hình và trỏ endpoint khác.
+        const expensePayload = {
+            ...payload,
+            event_id: eventId,
+            type: 'expense',
+            transaction_type: 'expense',
+        };
+        notifyCrmMaster('payment_voucher.created', expensePayload);
+        if (isN8nWebhookConfigured() && !areWebhookEndpointsEqual()) {
+            fireWebhook(event, expensePayload);
+        }
+    } else {
+        fireWebhook(event, payload);
+    }
 
     try {
         const recipientIds = await getNotificationRecipients(recipientRoles, recipientUserIds);

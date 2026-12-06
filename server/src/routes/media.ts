@@ -72,7 +72,7 @@ router.post('/to-drive', authenticate, async (req: AuthenticatedRequest, res, ne
 });
 
 /**
- * Upload VIDEO trực tiếp lên Drive (không qua Supabase)
+ * Upload ảnh/video trực tiếp lên Drive (không qua Supabase Storage)
  * Body: { base64, mimeType, fileName, folder? }
  */
 router.post('/to-drive-file', authenticate, async (req: AuthenticatedRequest, res, next) => {
@@ -87,18 +87,18 @@ router.post('/to-drive-file', authenticate, async (req: AuthenticatedRequest, re
 
         // Giới hạn ~40MB base64 (~30MB file) — Apps Script quota
         if (base64.length > 40 * 1024 * 1024) {
-            throw new ApiError('Video quá lớn để đẩy Drive qua Apps Script (tối đa ~30MB)', 413);
+            throw new ApiError('File quá lớn để đẩy Drive qua Apps Script (tối đa ~30MB)', 413);
         }
 
         const result = await callAppsScript({
             base64,
-            mimeType: mimeType || 'video/mp4',
+            mimeType: mimeType || 'application/octet-stream',
             fileName,
             folder: folder || undefined,
         });
 
         if (result.skipped) {
-            throw new ApiError('GOOGLE_DRIVE_APPSCRIPT_URL chưa cấu hình — không thể lưu video', 503);
+            throw new ApiError('GOOGLE_DRIVE_APPSCRIPT_URL chưa cấu hình — không thể lưu media lên Drive', 503);
         }
 
         res.json({ status: 'success', data: result });

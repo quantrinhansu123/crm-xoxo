@@ -3,6 +3,12 @@ import { supabaseAdmin } from '../config/supabase.js';
 import { ApiError } from '../middleware/errorHandler.js';
 import { authenticate, AuthenticatedRequest, requireManager } from '../middleware/auth.js';
 import { resolveTeamMembers, resolveStoreMembers, resolveStoreForManager } from '../utils/teamResolver.js';
+import {
+    pushKpiToSalaryRecordsAtomic,
+    type KpiSalaryPushUpdate,
+} from '../utils/payrollBatchCommit.js';
+import { fetchAllPages, queryInChunksPaginated } from '../utils/commissionCalculator.js';
+import { resolveKpiCommissionFactor } from '../utils/kpiPayrollResolver.js';
 
 const router = Router();
 
@@ -1633,54 +1639,44 @@ router.post('/monthly/:id/push-to-payroll', authenticate, requireManager, async 
         const year = Number(yearStr);
         const month = Number(monthStr);
 
-        // Look up assignment type for this policy
-        const { data: assignment } = await supabaseAdmin
+        // Look up assignment type for this policy (FAIL CLOSED on query error — never default to 'primary' on DB failure!)
+        const { data: assignment, error: assignmentErr } = await supabaseAdmin
             .from('employee_kpi_assignments')
-            .select('assignment_type, compensation_bucket, policy:kpi_policies(code)')
+            .select('id, assignment_type, compensation_bucket, updated_at, policy:kpi_policies(code)')
             .eq('employee_id', monthly.employee_id)
             .eq('policy_id', monthly.policy_id)
             .eq('is_active', true)
             .maybeSingle();
 
-        const salaryRecordList = await supabaseAdmin
-            .from('salary_records')
-            .select('id, kpi_secondary_details')
-            .eq('user_id', monthly.employee_id)
-            .eq('month', month)
-            .eq('year', year);
-        const salaryRecord = salaryRecordList.data?.[0] || null;
-
-        if (salaryRecord) {
-            const updateData: any = { updated_at: new Date().toISOString() };
-
-            if (!assignment || assignment.assignment_type === 'primary') {
-                updateData.kpi_achievement = monthly.total_score;
-                updateData.kpi_primary_score = monthly.total_score;
-                updateData.kpi_primary_rank = monthly.rank;
-                updateData.kpi_primary_bonus = monthly.kpi_bonus_amount;
-                updateData.kpi_primary_penalty = monthly.kpi_penalty_amount;
-                updateData.kpi_primary_commission_factor = monthly.kpi_commission_factor;
-            } else {
-                // Secondary: update the JSONB array
-                const existing = salaryRecord.kpi_secondary_details || [];
-                const filtered = (existing as any[]).filter((d: any) => d.policy_id !== monthly.policy_id);
-                filtered.push({
-                    policy_id: monthly.policy_id,
-                    policy_code: (assignment as any)?.policy?.code ?? '',
-                    score: monthly.total_score,
-                    rank: monthly.rank,
-                    bonus: monthly.kpi_bonus_amount,
-                    penalty: monthly.kpi_penalty_amount,
-                    commission_factor: monthly.kpi_commission_factor,
-                });
-                updateData.kpi_secondary_details = filtered;
-            }
-
-            await supabaseAdmin
-                .from('salary_records')
-                .update(updateData)
-                .eq('id', salaryRecord.id);
+        if (assignmentErr) {
+            throw new ApiError('Lỗi đọc phân bổ KPI nhân viên: ' + assignmentErr.message, 500);
         }
+
+        // Atomic transactional push via PostgreSQL RPC (verifies locked kpi_monthly & assignment under DB locks; fails closed 503 if RPC absent)
+        const assignmentType: 'primary' | 'secondary' =
+            !assignment || assignment.assignment_type === 'primary' ? 'primary' : 'secondary';
+        const { updatedCount } = await pushKpiToSalaryRecordsAtomic(supabaseAdmin, {
+            month,
+            year,
+            updates: [
+                {
+                    kpi_monthly_id: monthly.id,
+                    user_id: monthly.employee_id,
+                    policy_id: monthly.policy_id,
+                    expected_kpi_updated_at: monthly.updated_at ?? null,
+                    assignment_id: assignment?.id ?? null,
+                    expected_assignment_updated_at: assignment ? (assignment.updated_at ?? null) : null,
+                    assignment_type: assignmentType,
+                    policy_code: (assignment as any)?.policy?.code ?? '',
+                    total_score: Number(monthly.total_score) || 0,
+                    rank: monthly.rank ?? null,
+                    kpi_bonus_amount: Number(monthly.kpi_bonus_amount) || 0,
+                    kpi_penalty_amount: Number(monthly.kpi_penalty_amount) || 0,
+                    kpi_commission_factor: resolveKpiCommissionFactor(monthly.kpi_commission_factor, 100),
+                },
+            ],
+        });
+        const salaryRecordUpdated = updatedCount > 0;
 
         res.json({
             status: 'success',
@@ -1692,7 +1688,7 @@ router.post('/monthly/:id/push-to-payroll', authenticate, requireManager, async 
                 kpi_bonus_amount: monthly.kpi_bonus_amount,
                 kpi_penalty_amount: monthly.kpi_penalty_amount,
                 kpi_commission_factor: monthly.kpi_commission_factor,
-                salary_record_updated: !!salaryRecord
+                salary_record_updated: salaryRecordUpdated
             }
         });
     } catch (error) {
@@ -1706,13 +1702,21 @@ router.post('/monthly/batch-push', authenticate, requireManager, async (req: Aut
         const { month_key } = req.body;
         if (!month_key) throw new ApiError('Thiếu month_key', 400);
 
-        const { data: lockedRecords } = await supabaseAdmin
-            .from('kpi_monthly')
-            .select('*')
-            .eq('month_key', month_key)
-            .eq('status', 'locked');
+        const lockedRecords = await fetchAllPages<any>(
+            async (from, to) => {
+                const res = await supabaseAdmin
+                    .from('kpi_monthly')
+                    .select('*')
+                    .eq('month_key', month_key)
+                    .eq('status', 'locked')
+                    .order('id', { ascending: true })
+                    .range(from, to);
+                return { data: res.data, error: res.error };
+            },
+            { errorPrefix: 'Lỗi đọc danh sách KPI đã khóa' }
+        );
 
-        if (!lockedRecords || lockedRecords.length === 0) {
+        if (lockedRecords.length === 0) {
             throw new ApiError('Không có KPI nào đã khóa trong tháng này', 400);
         }
 
@@ -1720,68 +1724,55 @@ router.post('/monthly/batch-push', authenticate, requireManager, async (req: Aut
         const year = Number(yearStr);
         const month = Number(monthStr);
 
-        const employeeIds = [...new Set(lockedRecords.map((r: any) => r.employee_id))];
-        const { data: allAssignments } = await supabaseAdmin
-            .from('employee_kpi_assignments')
-            .select('employee_id, policy_id, assignment_type, compensation_bucket, policy:kpi_policies(code)')
-            .in('employee_id', employeeIds)
-            .eq('is_active', true);
+        const employeeIds = [...new Set(lockedRecords.map((r: any) => String(r.employee_id)))];
+        const allAssignments = await queryInChunksPaginated<any>(
+            employeeIds,
+            200,
+            async (chunk, from, to) => {
+                const res = await supabaseAdmin
+                    .from('employee_kpi_assignments')
+                    .select('id, employee_id, policy_id, assignment_type, compensation_bucket, updated_at, policy:kpi_policies(code)')
+                    .in('employee_id', chunk)
+                    .eq('is_active', true)
+                    .order('id', { ascending: true })
+                    .range(from, to);
+                return { data: res.data, error: res.error };
+            },
+            'Lỗi đọc cấu hình phân bổ KPI nhân viên'
+        );
 
         const assignmentLookup = new Map<string, any>();
-        for (const a of (allAssignments || [])) {
+        for (const a of allAssignments) {
             assignmentLookup.set(`${a.employee_id}:${a.policy_id}`, a);
         }
 
-        const { data: salaryRecords } = await supabaseAdmin
-            .from('salary_records')
-            .select('id, user_id, kpi_secondary_details')
-            .in('user_id', employeeIds)
-            .eq('month', month)
-            .eq('year', year);
-
-        const salaryRecordMap = new Map<string, any>();
-        for (const sr of (salaryRecords || [])) {
-            salaryRecordMap.set(sr.user_id, sr);
-        }
-
-        let updatedCount = 0;
-
-        for (const record of lockedRecords) {
-            const salaryRecord = salaryRecordMap.get(record.employee_id);
-            if (!salaryRecord) continue;
-
+        const kpiUpdates: KpiSalaryPushUpdate[] = lockedRecords.map((record: any) => {
             const assignment = assignmentLookup.get(`${record.employee_id}:${record.policy_id}`);
-            const updateData: any = { updated_at: new Date().toISOString() };
+            const assignmentType: 'primary' | 'secondary' =
+                !assignment || assignment.assignment_type === 'primary' ? 'primary' : 'secondary';
+            return {
+                kpi_monthly_id: record.id,
+                user_id: record.employee_id,
+                policy_id: record.policy_id,
+                expected_kpi_updated_at: record.updated_at ?? null,
+                assignment_id: assignment?.id ?? null,
+                expected_assignment_updated_at: assignment ? (assignment.updated_at ?? null) : null,
+                assignment_type: assignmentType,
+                policy_code: (assignment as any)?.policy?.code ?? '',
+                total_score: Number(record.total_score) || 0,
+                rank: record.rank ?? null,
+                kpi_bonus_amount: Number(record.kpi_bonus_amount) || 0,
+                kpi_penalty_amount: Number(record.kpi_penalty_amount) || 0,
+                kpi_commission_factor: resolveKpiCommissionFactor(record.kpi_commission_factor, 100),
+            };
+        });
 
-            if (!assignment || assignment.assignment_type === 'primary') {
-                updateData.kpi_achievement = record.total_score;
-                updateData.kpi_primary_score = record.total_score;
-                updateData.kpi_primary_rank = record.rank;
-                updateData.kpi_primary_bonus = record.kpi_bonus_amount;
-                updateData.kpi_primary_penalty = record.kpi_penalty_amount;
-                updateData.kpi_primary_commission_factor = record.kpi_commission_factor;
-            } else {
-                const existing = salaryRecord.kpi_secondary_details || [];
-                const filtered = (existing as any[]).filter((d: any) => d.policy_id !== record.policy_id);
-                filtered.push({
-                    policy_id: record.policy_id,
-                    policy_code: (assignment as any)?.policy?.code ?? '',
-                    score: record.total_score,
-                    rank: record.rank,
-                    bonus: record.kpi_bonus_amount,
-                    penalty: record.kpi_penalty_amount,
-                    commission_factor: record.kpi_commission_factor,
-                });
-                updateData.kpi_secondary_details = filtered;
-                salaryRecord.kpi_secondary_details = filtered;
-            }
-
-            await supabaseAdmin
-                .from('salary_records')
-                .update(updateData)
-                .eq('id', salaryRecord.id);
-            updatedCount++;
-        }
+        // Atomic all-or-nothing bulk push via PostgreSQL RPC (never partially applies on conflict; fails closed 503 if RPC absent)
+        const { updatedCount } = await pushKpiToSalaryRecordsAtomic(supabaseAdmin, {
+            month,
+            year,
+            updates: kpiUpdates,
+        });
 
         res.json({
             status: 'success',
