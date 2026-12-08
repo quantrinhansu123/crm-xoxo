@@ -11,7 +11,7 @@ import { Badge } from '@/components/ui/badge';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { TabsContent } from '@/components/ui/tabs';
-import { Dialog, DialogContent } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { Textarea } from '@/components/ui/textarea';
 import { formatCurrency, formatDateTime, cn } from '@/lib/utils';
 import { orderProductsApi } from '@/lib/api';
@@ -28,6 +28,7 @@ import {
 import { CustomerPhone } from '@/components/customers/CustomerPhone';
 import { OrderDetailMobileDetail } from '../components/OrderDetailMobileDetail';
 import { OrderItemPhotos, isCustomerProductItem } from '../components/OrderItemPhotos';
+import { OrderPhotoImage, OrderPhotoPreview } from '../components/OrderPhoto';
 
 interface DetailTabProps {
     order: Order;
@@ -336,7 +337,7 @@ export function DetailTab({
                                                                                 onClick={() => setImagePreviewUrl((product.product?.image || (product as any).product?.image) as string)}
                                                                                 className="w-14 h-14 shrink-0 rounded-xl overflow-hidden border-2 border-primary/10 bg-muted flex items-center justify-center shadow-sm focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-1"
                                                                             >
-                                                                                <img src={(product.product?.image || (product as any).product?.image) as string} alt={product.item_name} className="w-full h-full object-contain" />
+                                                                                <OrderPhotoImage url={(product.product?.image || (product as any).product?.image) as string} alt={product.item_name} className="w-full h-full object-contain" />
                                                                             </button>
                                                                         ) : (
                                                                             <div className="w-14 h-14 shrink-0 rounded-xl border-2 border-primary/10 bg-muted flex items-center justify-center shadow-sm">
@@ -422,7 +423,7 @@ export function DetailTab({
                                                                                     onClick={() => setImagePreviewUrl((svc.service?.image || svc.product?.image || (svc as any).product?.image) as string)}
                                                                                     className="w-9 h-9 shrink-0 rounded-lg overflow-hidden border bg-muted flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-1"
                                                                                 >
-                                                                                    <img src={(svc.service?.image || svc.product?.image || (svc as any).product?.image) as string} alt={svc.item_name} className="w-full h-full object-contain" />
+                                                                                    <OrderPhotoImage url={(svc.service?.image || svc.product?.image || (svc as any).product?.image) as string} alt={svc.item_name} className="w-full h-full object-contain" />
                                                                                 </button>
                                                                             ) : (
                                                                                 <div className="w-9 h-9 shrink-0 rounded-lg bg-muted flex items-center justify-center">
@@ -496,7 +497,7 @@ export function DetailTab({
                                                                         onClick={() => setImagePreviewUrl((item.product?.image || item.service?.image) as string)}
                                                                         className="w-12 h-12 shrink-0 rounded-xl overflow-hidden border bg-muted flex items-center justify-center shadow-sm focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-1"
                                                                     >
-                                                                        <img src={item.product?.image || item.service?.image as string} alt={item.item_name} className="w-full h-full object-contain" />
+                                                                        <OrderPhotoImage url={item.product?.image || item.service?.image as string} alt={item.item_name} className="w-full h-full object-contain" />
                                                                     </button>
                                                                 ) : (
                                                                     <div className="w-12 h-12 shrink-0 rounded-xl bg-muted flex items-center justify-center shadow-sm">
@@ -567,10 +568,9 @@ export function DetailTab({
                     {/* Dialog xem ảnh sản phẩm/dịch vụ */}
                     <Dialog open={!!imagePreviewUrl} onOpenChange={(open) => !open && setImagePreviewUrl(null)}>
                         <DialogContent className="max-w-4xl p-0 overflow-hidden">
+                            <DialogTitle className="sr-only">Xem ảnh sản phẩm hoặc dịch vụ</DialogTitle>
                             <div className="relative">
-                                {imagePreviewUrl && (
-                                    <img src={imagePreviewUrl} alt="Xem ảnh" className="w-full h-auto max-h-[85vh] object-contain" />
-                                )}
+                                {imagePreviewUrl && <OrderPhotoPreview url={imagePreviewUrl} />}
                                 <Button
                                     type="button"
                                     variant="ghost"

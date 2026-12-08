@@ -1,11 +1,13 @@
 import { useState } from 'react';
+import { isAxiosError } from 'axios';
 import { Image as ImageIcon, Loader2, Plus, X } from 'lucide-react';
 import { toast } from 'sonner';
-import { Dialog, DialogContent } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { uploadFile } from '@/lib/supabase';
 import { orderProductsApi } from '@/lib/api';
 import type { OrderItem } from '@/hooks/useOrders';
 import { cn } from '@/lib/utils';
+import { OrderPhotoImage, OrderPhotoPreview } from './OrderPhoto';
 
 export function parseProductImages(item: OrderItem): string[] {
     const raw = (item as { product_images?: string[] }).product_images;
@@ -46,6 +48,7 @@ export function OrderItemPhotos({
         if (!files?.length || !canEdit) return;
 
         setUploading(true);
+        let savingImages = false;
         try {
             const uploaded: string[] = [];
             for (let i = 0; i < files.length; i++) {
@@ -53,9 +56,15 @@ export function OrderItemPhotos({
                 if (error) throw error;
                 if (url) uploaded.push(url);
             }
+            savingImages = true;
             await saveImages([...images, ...uploaded]);
-        } catch {
-            toast.error('Lỗi khi tải ảnh');
+        } catch (error) {
+            const detail = isAxiosError<{ message?: string }>(error)
+                ? error.response?.data?.message
+                : error instanceof Error ? error.message : undefined;
+            toast.error(savingImages ? 'Không thể lưu ảnh vào sản phẩm' : 'Không thể tải ảnh lên Google Drive', {
+                description: detail,
+            });
         } finally {
             setUploading(false);
             e.target.value = '';
@@ -158,7 +167,7 @@ export function OrderItemPhotos({
                         )}
                         onClick={() => setPreviewUrl(url)}
                     >
-                        <img src={url} alt="" className="h-full w-full object-cover" />
+                        <OrderPhotoImage url={url} alt={item.item_name} className="h-full w-full object-cover" />
                         {canEdit && (
                             <span
                                 role="button"
@@ -186,10 +195,9 @@ export function OrderItemPhotos({
             {variant === 'table' && addControl}
 
             <Dialog open={!!previewUrl} onOpenChange={(open) => !open && setPreviewUrl(null)}>
-                <DialogContent className="max-w-sm gap-0 overflow-hidden p-0">
-                    {previewUrl && (
-                        <img src={previewUrl} alt="Xem ảnh" className="max-h-[70vh] w-full object-contain" />
-                    )}
+                <DialogContent className="max-w-4xl gap-0 overflow-hidden p-0">
+                    <DialogTitle className="sr-only">Xem ảnh sản phẩm</DialogTitle>
+                    {previewUrl && <OrderPhotoPreview url={previewUrl} />}
                 </DialogContent>
             </Dialog>
         </div>
