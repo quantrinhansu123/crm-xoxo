@@ -5,7 +5,7 @@
  * Sau đó GET phải hiện: usage có chữ "base64" hoặc "share"
  */
 
-var FOLDER_ID = '1fttSVyJzYO4BtZf2QeOJhkhXbXjdJM8k';
+var FOLDER_ID = '13c491kRjltTObotZZkaxfnxMd2qPXXvi';
 
 function doPost(e) {
   try {
