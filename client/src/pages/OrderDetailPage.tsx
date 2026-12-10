@@ -67,6 +67,8 @@ import { SalesTab } from './OrderDetailPage/tabs/SalesTab';
 import { WorkflowTab } from './OrderDetailPage/tabs/WorkflowTab';
 import { AftersaleTab } from './OrderDetailPage/tabs/AftersaleTab';
 import { CareTab } from './OrderDetailPage/tabs/CareTab';
+import { ReturnToTechDialog } from './OrderDetailPage/dialogs/ReturnToTechDialog';
+import type { WorkflowKanbanGroup } from './OrderDetailPage/types';
 import { TECH_ROOMS } from '@/components/orders/constants';
 import { columns, getAfterSaleStageLabel, getCareWarrantyStageLabel } from './OrderDetailPage/constants';
 import { getStatusVariant, getSLADisplay } from './OrderDetailPage/utils';
@@ -261,6 +263,7 @@ export function OrderDetailPage() {
 
     // Dialog & UI States
     const [activeTab, setActiveTab] = useState('detail');
+    const [returnToTechGroup, setReturnToTechGroup] = useState<WorkflowKanbanGroup | null>(null);
     const [showPrintDialog, setShowPrintDialog] = useState(false);
     const [showInvoicePrintDialog, setShowInvoicePrintDialog] = useState(false);
     const [showPaymentDialog, setShowPaymentDialog] = useState(false);
@@ -1013,6 +1016,7 @@ export function OrderDetailPage() {
                 <AftersaleTab
                     order={order}
                     groups={workflowKanbanGroups}
+                    onReturnToTech={order.status === 'cancelled' ? undefined : setReturnToTechGroup}
                     aftersaleLogs={aftersaleLogs}
                     updateOrderAfterSale={updateOrderAfterSale}
                     reloadOrder={reloadOrder}
@@ -1029,6 +1033,7 @@ export function OrderDetailPage() {
                 <CareTab
                     order={order}
                     groups={workflowKanbanGroups}
+                    onReturnToTech={order.status === 'cancelled' ? undefined : setReturnToTechGroup}
                     careLogs={careLogs}
                     updateOrderAfterSale={updateOrderAfterSale}
                     reloadOrder={reloadOrder}
@@ -1041,6 +1046,20 @@ export function OrderDetailPage() {
             </Tabs>
 
             {/* Dialogs */}
+            {returnToTechGroup && (
+                <ReturnToTechDialog
+                    group={returnToTechGroup}
+                    onClose={() => setReturnToTechGroup(null)}
+                    onReturned={async () => {
+                        try {
+                            await reloadOrder();
+                            await fetchKanbanLogs(order.id);
+                        } catch {
+                            toast.error('Đã trả kỹ thuật nhưng không tải lại được đơn. Vui lòng làm mới trang.');
+                        }
+                    }}
+                />
+            )}
             <PrintQRDialog
                 order={order}
                 open={showPrintDialog}

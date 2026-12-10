@@ -1,7 +1,8 @@
 import React, { memo, useState } from 'react';
-import { Heart, Wrench, History, ShoppingBag, User as UserIcon, Tag, FileText } from 'lucide-react';
+import { Heart, Wrench, History, ShoppingBag, User as UserIcon, Tag, FileText, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { TabsContent } from '@/components/ui/tabs';
 import { DragDropContext, Droppable, Draggable, type DropResult } from '@hello-pangea/dnd';
@@ -21,6 +22,7 @@ import { ForwardMoveDialog } from '@/components/orders/ForwardMoveDialog';
 interface CareTabProps {
     order: Order | null;
     groups: WorkflowKanbanGroup[];
+    onReturnToTech?: (group: WorkflowKanbanGroup) => void;
     careLogs: any[];
     updateOrderAfterSale: (patch: Partial<Order>) => void;
     reloadOrder: () => Promise<void>;
@@ -49,6 +51,7 @@ const CareCard = memo(({
     isPhoneView = false,
     flowColumns = [],
     onCareMove,
+    onReturnToTech,
 }: {
     group: WorkflowKanbanGroup;
     index: number;
@@ -58,6 +61,7 @@ const CareCard = memo(({
     isPhoneView?: boolean;
     flowColumns?: MobileKanbanColumn[];
     onCareMove?: (result: DropResult) => void;
+    onReturnToTech?: (group: WorkflowKanbanGroup) => void;
 }) => {
     const productItem = group.product;
     const productName = productItem?.item_name || 'Sản phẩm';
@@ -120,6 +124,16 @@ const CareCard = memo(({
                             {col.flow === 'warranty' ? <Wrench className="h-3.5 w-3.5" /> : <Heart className="h-3.5 w-3.5" />}
                         </div>
                     </div>
+                    {col.flow === 'care' && onReturnToTech && (
+                        <Button
+                            variant="outline"
+                            size="sm"
+                            className="mt-2 w-full border-amber-300 text-amber-800 hover:bg-amber-50"
+                            onClick={(event) => { event.stopPropagation(); onReturnToTech(group); }}
+                        >
+                            <RotateCcw className="h-3.5 w-3.5" /> Trả về phòng KT cũ
+                        </Button>
+                    )}
                     {onCareMove && flowColumns.length > 0 && (
                         <MobileKanbanMoveBar
                             columns={flowColumns}
@@ -141,6 +155,7 @@ CareCard.displayName = 'CareCard';
 export function CareTab({
     order,
     groups,
+    onReturnToTech,
     careLogs,
     updateOrderAfterSale,
     reloadOrder,
@@ -367,6 +382,7 @@ export function CareTab({
                                                                 onProductCardClick={onProductCardClick}
                                                                 isPhoneView
                                                                 flowColumns={careColumns}
+                                                                onReturnToTech={onReturnToTech}
                                                                 onCareMove={handleCareDragEnd}
                                                             />
                                                         ))}
@@ -464,6 +480,7 @@ export function CareTab({
                                                                     col={col}
                                                                     order={order}
                                                                     onProductCardClick={onProductCardClick}
+                                                                    onReturnToTech={onReturnToTech}
                                                                 />
                                                             ))}
                                                             {provided.placeholder}

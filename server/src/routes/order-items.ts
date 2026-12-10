@@ -4,6 +4,7 @@ import { authenticate, AuthenticatedRequest } from '../middleware/auth.js';
 import { ApiError } from '../middleware/errorHandler.js';
 import {
     isMissingReturnToTechRpcError,
+    restoreReworkedItemToAfterSale,
     runCheckedAuditWrites,
     runCompensatingRollback,
     wrapMutationWithRollbackErrors,
@@ -1671,7 +1672,7 @@ router.patch('/steps/:stepId/complete', authenticate, async (req: AuthenticatedR
 
         if (allStepsCompleted) {
             if (isV2 && step.order_product_service_id) {
-                await supabaseAdmin
+                const { error: serviceError } = await supabaseAdmin
                     .from('order_product_services')
                     .update({
                         status: 'completed',
@@ -1680,8 +1681,9 @@ router.patch('/steps/:stepId/complete', authenticate, async (req: AuthenticatedR
                         phase_stage: 'done'
                     })
                     .eq('id', step.order_product_service_id);
+                if (serviceError) throw new ApiError('Không thể hoàn thành dịch vụ: ' + serviceError.message, 500);
             } else if (step.order_item_id) {
-                await supabaseAdmin
+                const { error: itemError } = await supabaseAdmin
                     .from('order_items')
                     .update({
                         status: 'completed',
@@ -1690,6 +1692,7 @@ router.patch('/steps/:stepId/complete', authenticate, async (req: AuthenticatedR
                         phase_stage: 'done'
                     })
                     .eq('id', step.order_item_id);
+                if (itemError) throw new ApiError('Không thể hoàn thành hạng mục: ' + itemError.message, 500);
             }
 
             // Nếu vừa xong hết bước của một item/service, kiểm tra toàn đơn: nếu mọi bước quy trình trong đơn đã xong thì chuyển đơn sang tech_completed
@@ -1697,12 +1700,14 @@ router.patch('/steps/:stepId/complete', authenticate, async (req: AuthenticatedR
             if (step.order_item_id) {
                 const { data: oi } = await supabaseAdmin.from('order_items').select('order_id').eq('id', step.order_item_id).single();
                 orderId = (oi as { order_id?: string } | null)?.order_id ?? null;
+                if (orderId) await restoreReworkedItemToAfterSale('order_item', step.order_item_id, orderId, userId ?? null);
             } else if (step.order_product_service_id) {
                 const { data: ops } = await supabaseAdmin.from('order_product_services').select('order_product_id').eq('id', step.order_product_service_id).single();
                 const opId = (ops as { order_product_id?: string } | null)?.order_product_id;
                 if (opId) {
                     const { data: op } = await supabaseAdmin.from('order_products').select('order_id').eq('id', opId).single();
                     orderId = (op as { order_id?: string } | null)?.order_id ?? null;
+                    if (orderId) await restoreReworkedItemToAfterSale('order_product', opId, orderId, userId ?? null);
                 }
             }
             if (orderId) {
@@ -3004,7 +3009,6 @@ router.post('/:id/return-to-tech', authenticate, async (req: AuthenticatedReques
                     phase_stage: targetPhaseStage,
                     after_sale_stage: null,
                     completed_at: null,
-                    updated_at: now,
                 })
                 .eq('id', id)
                 .select()
@@ -3037,6 +3041,8 @@ router.post('/:id/return-to-tech', authenticate, async (req: AuthenticatedReques
                             order_id: item.order_id,
                             from_stage: item.after_sale_stage || 'after1',
                             to_stage: 'workflow',
+                            entity_type: 'order_item',
+                            entity_id: id,
                             notes: `Trả về phòng kỹ thuật cũ${reopenedDeptName ? ` (${reopenedDeptName})` : ''}${reason ? `: ${reason}` : ''}`,
                             created_by: req.user?.id || null,
                         }),
@@ -3048,7 +3054,7 @@ router.post('/:id/return-to-tech', authenticate, async (req: AuthenticatedReques
                     supabaseAdmin.from('order_workflow_step_log').insert({
                         entity_id: id,
                         order_item_step_id: lastStep?.id || null,
-                        action: 'returned_to_tech',
+                        action: 'backward_move',
                         step_name: reopenedDeptName || 'Phòng kỹ thuật',
                         notes: `Khách chưa ưng — trả lại phòng kỹ thuật cũ${reason ? `: ${reason}` : ''}`,
                         created_by: req.user?.id || null,

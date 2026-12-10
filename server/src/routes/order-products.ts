@@ -1327,6 +1327,7 @@ router.post('/:id/return-to-tech', authenticate, async (req: AuthenticatedReques
                             })[0] ||
                         svcSteps[0] ||
                         null;
+                    if (!targetStep && ['completed', 'cancelled'].includes(svc.status)) continue;
 
                     let serviceDeptName: string | null = null;
                     if (targetStep) {
@@ -1373,7 +1374,6 @@ router.post('/:id/return-to-tech', authenticate, async (req: AuthenticatedReques
                             current_phase: 'workflow',
                             phase_stage: targetStep ? 'room_active' : 'waiting',
                             completed_at: null,
-                            updated_at: now,
                         })
                         .eq('id', svcId);
 
@@ -1432,6 +1432,8 @@ router.post('/:id/return-to-tech', authenticate, async (req: AuthenticatedReques
                             order_id: product.order_id,
                             from_stage: product.after_sale_stage || 'after1',
                             to_stage: 'workflow',
+                            entity_type: 'order_product',
+                            entity_id: id,
                             notes: `Trả SP ${product.name || product.product_code || ''} về phòng kỹ thuật cũ${reopenedDeptNames.length > 0 ? ` (${reopenedDeptNames.join(', ')})` : ''}${reason ? `: ${reason}` : ''}`,
                             created_by: req.user?.id || null,
                         }),
@@ -1452,15 +1454,14 @@ router.post('/:id/return-to-tech', authenticate, async (req: AuthenticatedReques
                         }),
                 });
             }
-            for (const svcId of serviceIds) {
-                const svcReopened = reopenedByService.get(svcId);
+            for (const [svcId, svcReopened] of reopenedByService) {
                 auditSteps.push({
                     label: `order_workflow_step_log(${svcId})`,
                     run: async () =>
                         supabaseAdmin.from('order_workflow_step_log').insert({
                             entity_id: svcId,
                             order_item_step_id: svcReopened?.stepId || null,
-                            action: 'returned_to_tech',
+                            action: 'backward_move',
                             step_name: svcReopened?.deptName || 'Phòng kỹ thuật',
                             notes: `Khách chưa ưng — trả lại phòng kỹ thuật cũ${reason ? `: ${reason}` : ''}`,
                             created_by: req.user?.id || null,

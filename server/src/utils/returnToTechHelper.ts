@@ -1,4 +1,5 @@
 import { ApiError } from '../middleware/errorHandler.js';
+import { supabaseAdmin } from '../config/supabase.js';
 
 export interface SupabaseMutationResult {
     error?: { message?: string | null; code?: string | null } | null;
@@ -7,6 +8,65 @@ export interface SupabaseMutationResult {
 export interface NamedSupabaseStep {
     label: string;
     run: () => Promise<SupabaseMutationResult | void>;
+}
+
+export async function restoreReworkedItemToAfterSale(
+    entityType: 'order_product' | 'order_item',
+    entityId: string,
+    orderId: string,
+    userId: string | null,
+): Promise<void> {
+    const { data: lastMove, error: logError } = await supabaseAdmin
+        .from('order_after_sale_stage_log')
+        .select('to_stage')
+        .eq('order_id', orderId)
+        .eq('entity_type', entityType)
+        .eq('entity_id', entityId)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+    if (logError) throw new ApiError('Không thể đọc lịch sử trả kỹ thuật: ' + logError.message, 500);
+    if (lastMove?.to_stage !== 'workflow') return;
+
+    if (entityType === 'order_product') {
+        const { data: remaining, error } = await supabaseAdmin
+            .from('order_product_services')
+            .select('id')
+            .eq('order_product_id', entityId)
+            .not('status', 'in', '(completed,cancelled)')
+            .limit(1);
+        if (error) throw new ApiError('Không thể kiểm tra dịch vụ đang làm lại: ' + error.message, 500);
+        if (remaining?.length) return;
+    }
+
+    const table = entityType === 'order_product' ? 'order_products' : 'order_items';
+    const { data: updated, error } = await supabaseAdmin
+        .from(table)
+        .update({
+            status: 'completed',
+            current_phase: 'after_sale',
+            phase_stage: 'after1',
+            after_sale_stage: 'after1',
+            completed_at: new Date().toISOString(),
+        })
+        .eq('id', entityId)
+        .eq('current_phase', 'workflow')
+        .is('after_sale_stage', null)
+        .select('id')
+        .maybeSingle();
+    if (error) throw new ApiError('Không thể chuyển hạng mục đã làm lại về Ảnh hoàn thiện: ' + error.message, 500);
+    if (!updated) return;
+
+    const { error: auditError } = await supabaseAdmin.from('order_after_sale_stage_log').insert({
+        order_id: orderId,
+        entity_type: entityType,
+        entity_id: entityId,
+        from_stage: 'workflow',
+        to_stage: 'after1',
+        notes: 'Kỹ thuật đã hoàn thành làm lại',
+        created_by: userId,
+    });
+    if (auditError) console.error('[return-to-tech] Unable to record return to After Sale:', auditError.message);
 }
 
 /**

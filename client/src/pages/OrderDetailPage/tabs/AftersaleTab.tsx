@@ -1,15 +1,12 @@
 import React, { memo, useState, useEffect, useRef, useCallback } from 'react';
 import {
     RefreshCcw, Camera, Upload, ThumbsUp, ThumbsDown, Bot, Copy, History, ShoppingBag,
-    Tag, FileText, Wrench, User as UserIcon, Package, Truck, Clock, AlertCircle, RotateCcw, Loader2
+    Tag, FileText, Wrench, User as UserIcon, Package, Truck, Clock, AlertCircle, RotateCcw
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { Label } from '@/components/ui/label';
-import { Textarea } from '@/components/ui/textarea';
 import { TabsContent } from '@/components/ui/tabs';
 import { DragDropContext, Droppable, Draggable, type DropResult } from '@hello-pangea/dnd';
 import { cn } from '@/lib/utils';
@@ -38,6 +35,7 @@ import { parseProductImages } from '../components/OrderItemPhotos';
 interface AftersaleTabProps {
     order: Order | null;
     groups: WorkflowKanbanGroup[];
+    onReturnToTech?: (group: WorkflowKanbanGroup) => void;
     aftersaleLogs: any[];
     updateOrderAfterSale: (patch: Partial<Order>) => void;
     reloadOrder: () => Promise<void>;
@@ -351,7 +349,7 @@ const AftersaleCard = memo(({
                                     )}
                                 </div>
                             )}
-                            {onReturnToTech && col.id !== 'after4' && (
+                            {onReturnToTech && (
                                 <Button
                                     variant="outline"
                                     size="sm"
@@ -469,7 +467,7 @@ const AftersaleCard = memo(({
                                     </Button>
                                 </div>
                             )}
-                            {onReturnToTech && col.id !== 'after4' && (
+                            {onReturnToTech && (
                                 <Button
                                     variant="outline"
                                     size="sm"
@@ -527,6 +525,7 @@ AftersaleCard.displayName = 'AftersaleCard';
 export function AftersaleTab({
     order,
     groups,
+    onReturnToTech,
     aftersaleLogs,
     updateOrderAfterSale,
     reloadOrder,
@@ -545,36 +544,6 @@ export function AftersaleTab({
     const mobileScrollRef = useRef<HTMLDivElement>(null);
     const mobileAfterInitializedRef = useRef(false);
     const [kanbanNow, setKanbanNow] = useState(() => Date.now());
-    const [returnGroup, setReturnGroup] = useState<WorkflowKanbanGroup | null>(null);
-    const [returnReason, setReturnReason] = useState('');
-    const [returningToTech, setReturningToTech] = useState(false);
-
-    const handleConfirmReturnToTech = async () => {
-        if (!order || !returnGroup) return;
-        const targetItem = returnGroup.product || returnGroup.services?.[0];
-        if (!targetItem?.id) return;
-
-        setReturningToTech(true);
-        try {
-            const isCustomerItem = !!(
-                returnGroup.product?.is_customer_item ||
-                (returnGroup.product as any)?.product_code ||
-                (returnGroup.product as any)?.item_code
-            );
-            const res = isCustomerItem
-                ? await orderProductsApi.returnToTech(targetItem.id, { reason: returnReason.trim() || undefined })
-                : await orderItemsApi.returnToTech(targetItem.id, { reason: returnReason.trim() || undefined });
-            toast.success(res.data?.message || 'Đã trả sản phẩm về phòng kỹ thuật cũ');
-            setReturnGroup(null);
-            setReturnReason('');
-            await reloadOrder();
-            await fetchKanbanLogs(order.id);
-        } catch (err: any) {
-            toast.error(err?.response?.data?.message || err?.message || 'Không thể trả sản phẩm về phòng kỹ thuật');
-        } finally {
-            setReturningToTech(false);
-        }
-    };
     const afterColumns = React.useMemo<MobileKanbanColumn[]>(() => AFTER_COLS.map((c) => ({
         id: c.id,
         title: AFTER_COL_TAB_LABELS[c.id],
@@ -890,10 +859,7 @@ export function AftersaleTab({
                                                                     onProductCardClick={onProductCardClick}
                                                                     getSLADisplay={getSLADisplay}
                                                                     onFeedbackAction={handleFeedbackAction}
-                                                                    onReturnToTech={(g) => {
-                                                                        setReturnGroup(g);
-                                                                        setReturnReason('');
-                                                                    }}
+                                                                    onReturnToTech={onReturnToTech}
                                                                     isPhoneView
                                                                     afterColumns={afterColumns}
                                                                     onAfterSaleMove={handleAfterSaleDragEnd}
@@ -948,10 +914,7 @@ export function AftersaleTab({
                                                                 onProductCardClick={onProductCardClick}
                                                                 getSLADisplay={getSLADisplay}
                                                                 onFeedbackAction={handleFeedbackAction}
-                                                                onReturnToTech={(g) => {
-                                                                    setReturnGroup(g);
-                                                                    setReturnReason('');
-                                                                }}
+                                                                onReturnToTech={onReturnToTech}
                                                                 now={kanbanNow}
                                                             />
                                                         ))}
@@ -1092,47 +1055,6 @@ export function AftersaleTab({
                 </Card>
             </div>
 
-            <Dialog open={!!returnGroup} onOpenChange={(open) => { if (!open && !returningToTech) setReturnGroup(null); }}>
-                <DialogContent className="sm:max-w-[440px]">
-                    <DialogHeader>
-                        <DialogTitle className="flex items-center gap-2 text-amber-800">
-                            <RotateCcw className="h-5 w-5" />
-                            Trả về phòng kỹ thuật cũ làm lại
-                        </DialogTitle>
-                        <DialogDescription className="text-xs">
-                            Sản phẩm <strong>{returnGroup?.product?.item_name || returnGroup?.services?.[0]?.item_name || 'này'}</strong> sẽ quay về đúng phòng kỹ thuật gần nhất để hoàn thiện lại. Khi kỹ thuật hoàn thành xong, sản phẩm sẽ tự quay lại bước Ảnh hoàn thiện (After Sale).
-                        </DialogDescription>
-                    </DialogHeader>
-                    <div className="space-y-2 py-2">
-                        <Label className="text-xs font-bold text-gray-600 uppercase">Lý do / Yêu cầu làm lại</Label>
-                        <Textarea
-                            value={returnReason}
-                            onChange={(e) => setReturnReason(e.target.value)}
-                            placeholder="VD: Khách đến xem chưa ưng, yêu cầu xử lý lại..."
-                            className="min-h-[84px] text-xs"
-                        />
-                    </div>
-                    <DialogFooter className="gap-2">
-                        <Button
-                            variant="outline"
-                            size="sm"
-                            onClick={() => setReturnGroup(null)}
-                            disabled={returningToTech}
-                        >
-                            Hủy
-                        </Button>
-                        <Button
-                            size="sm"
-                            className="bg-amber-600 hover:bg-amber-700 text-white font-bold"
-                            onClick={handleConfirmReturnToTech}
-                            disabled={returningToTech}
-                        >
-                            {returningToTech ? <Loader2 className="h-4 w-4 animate-spin mr-1.5" /> : <RotateCcw className="h-4 w-4 mr-1.5" />}
-                            Xác nhận trả kỹ thuật
-                        </Button>
-                    </DialogFooter>
-                </DialogContent>
-            </Dialog>
         </TabsContent>
     );
 }
